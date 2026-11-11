@@ -1,5 +1,7 @@
 use super::api_client::TlsConfig;
-use super::base::{ConfigKey, ModelInfo, Provider, ProviderDef, ProviderMetadata, ProviderType};
+use super::base::{
+    find_declared_model, ConfigKey, ModelInfo, Provider, ProviderDef, ProviderMetadata, ProviderType,
+};
 use super::inventory::{InventoryIdentityInput, InventoryRegistration, InventoryResolvers};
 use crate::config::{DeclarativeProviderConfig, ExtensionConfig};
 use anyhow::Result;
@@ -82,6 +84,18 @@ impl ProviderEntry {
         // Canonical detection may already have populated supports_vision earlier
         // in materialization, so declared metadata has to overwrite it here.
         model = model.with_declared_vision_support(&self.metadata.known_models);
+        // The reasoning counterpart to the vision rule above. Nothing applied a declared
+        // `models[].reasoning`, so a custom provider could set `"reasoning": true` and goose
+        // would still derive reasoning from the canonical registry and the OpenAI-name heuristic
+        // alone - the effort selector appeared but sent no `reasoning_effort`. `ModelInfo.reasoning`
+        // is a plain bool, so "declared false" and "not declared" are indistinguishable: only an
+        // explicit true overrides, everything else keeps what materialization already derived.
+        if find_declared_model(&self.metadata.known_models, &model.model_name)
+            .map(|m| m.reasoning)
+            .unwrap_or(false)
+        {
+            model.reasoning = Some(true);
+        }
         crate::model_config::materialize_catalog_model_config(
             &self.metadata.name,
             &self.catalog_provider_id,

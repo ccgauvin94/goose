@@ -309,7 +309,16 @@ impl ModelConfig {
     }
 
     pub fn openai_reasoning_for_model(&self, model_name: &str) -> bool {
-        openai_model_reasons(model_name).is_some_and(|by_name| self.reasoning.unwrap_or(by_name))
+        // An explicit declaration wins outright. `openai_model_reasons` exists to stop a
+        // non-OpenAI model from *inferring* OpenAI reasoning support - not to override a provider
+        // that has declared it. Letting it decide first made the wire gate disagree with
+        // `is_reasoning_model()` (which reads `self.reasoning` first): a model whose name resolves
+        // to a non-`openai/` canonical entry - `deepseek/deepseek-flash`, `zhipuai/glm-5.3-flash` -
+        // returned false here, so the effort selector appeared and sent nothing.
+        if let Some(reasoning) = self.reasoning {
+            return reasoning;
+        }
+        openai_model_reasons(model_name).unwrap_or(false)
     }
 
     pub fn uses_openai_reasoning_shape(&self, model_name: &str, format: ReasoningFormat) -> bool {
