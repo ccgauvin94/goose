@@ -20,6 +20,7 @@ use crate::agents::state_machine::ops_llm::{ADVERTISED_TOOLS_NOTE, LLM_OPERATION
 use crate::agents::state_machine::ops_recipe::final_output_called_with_other_tools;
 use crate::agents::state_machine::ops_skills::LOAD_SKILL_TOOL_NAME;
 use crate::agents::state_machine::post_tool_hook::run_post_tool_call_hook;
+use crate::agents::tool_deferral::{deferred_tool_names, ToolDeferralStrategy};
 use crate::agents::state_machine::{
     applied, messages_since_kickoff, not_applicable, yielded_with, ConversationEffect, Emitter,
     GooseEffect, Operation, OperationResult, SlashCommand,
@@ -317,7 +318,7 @@ pub struct ToolExecutionOperation {
     post_tool_call_hook: Arc<dyn PostToolCallHook<Session>>,
     lease: Arc<StdMutex<Option<Arc<ExtensionLease>>>>,
     batch: Arc<StdMutex<ToolBatch>>,
-    defer_tools: bool,
+    deferral: ToolDeferralStrategy,
     always_load_tools: HashSet<String>,
 }
 
@@ -327,7 +328,7 @@ impl ToolExecutionOperation {
         hook_manager: HookManager,
         post_tool_call_hook: Arc<dyn PostToolCallHook<Session>>,
         lease: Arc<StdMutex<Option<Arc<ExtensionLease>>>>,
-        defer_tools: bool,
+        deferral: ToolDeferralStrategy,
         always_load_tools: Vec<String>,
     ) -> Self {
         Self {
@@ -336,7 +337,7 @@ impl ToolExecutionOperation {
             post_tool_call_hook,
             lease,
             batch: Arc::default(),
-            defer_tools,
+            deferral,
             always_load_tools: always_load_tools.into_iter().collect(),
         }
     }
@@ -347,7 +348,14 @@ impl ToolExecutionOperation {
             return false;
         }
         let _ = lease;
-        self.defer_tools
+        self.deferral.defers_tools()
+    }
+
+    /// Whether goose publishes the withheld names itself, with `enable_tools`
+    /// and the prompt part that lists them. A provider-native strategy does
+    /// not: its search tool is the way back to the schemas.
+    fn publishes_deferred_names(&self, lease: &ExtensionLease) -> bool {
+        self.defers_tools(lease) && !self.deferral.is_provider_native()
     }
 
     async fn mcp_tools(&self, lease: &ExtensionLease) -> Vec<Tool> {
@@ -899,13 +907,10 @@ impl Operation<Session, GooseEffect> for ToolExecutionOperation {
     async fn inference_tools(&self, session: &Session) -> Result<Vec<Tool>> {
         let lease = self.lease(session).await?;
         let mut tools = lease.tools_excluding(crate::skills::EXTENSION_NAME).await;
-        if self.defers_tools(&lease) {
-            let deferred: HashSet<_> = self
-                .mcp_tools(&lease)
+        if self.defers_tools(&lease) && !self.deferral.is_provider_native() {
+            let deferred: HashSet<_> = deferred_tool_names(&lease, &self.always_load_tools)
                 .await
                 .into_iter()
-                .filter(|tool| !self.always_load_tools.contains(tool.name.as_ref()))
-                .map(|tool| tool.name.to_string())
                 .collect();
             let enabled = session
                 .conversation
@@ -966,14 +971,8 @@ impl Operation<Session, GooseEffect> for ToolExecutionOperation {
             &extensions,
             self.defers_tools(&lease),
         ));
-        if self.defers_tools(&lease) {
-            let mut names: Vec<_> = self
-                .mcp_tools(&lease)
-                .await
-                .into_iter()
-                .filter(|tool| !self.always_load_tools.contains(tool.name.as_ref()))
-                .map(|tool| tool.name.to_string())
-                .collect();
+        if self.publishes_deferred_names(&lease) {
+            let mut names = deferred_tool_names(&lease, &self.always_load_tools).await;
             names.sort();
             prompt_parts.push(("mcp_tools".to_string(), format!(
                 "MCP tools available to enable: {}. Call enable_tools with exact tool_names before using them. \
