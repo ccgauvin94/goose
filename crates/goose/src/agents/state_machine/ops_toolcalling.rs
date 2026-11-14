@@ -19,6 +19,7 @@ use crate::agents::state_machine::{
     applied, messages_since_kickoff, not_applicable, Emitter, GooseEffect, Operation,
     OperationResult,
 };
+use crate::agents::tool_deferral::{called_without_discovery, ToolDeferralStrategy};
 use crate::agents::tool_execution::ToolCallResult;
 use crate::agents::tool_snapshot::ToolSnapshot;
 use crate::agents::AgentEvent;
@@ -46,15 +47,20 @@ fn enable_tools_tool() -> Result<Tool> {
     )?)?;
     Ok(Tool::new(
         ENABLE_TOOLS,
-        "Enable MCP tools listed in the system instructions. Call them in your next response.",
+        "Load the argument schema of a tool named in the system instructions. It returns the definition and does \
+         not run the tool; the tool was already callable without this call, so only ask when you need to know its \
+         arguments.",
         schema,
     )
     .annotate(ToolAnnotations::new().read_only(true)))
 }
 
-fn enabled_tools(conversation: &Conversation) -> HashSet<String> {
+/// The tools whose definitions an earlier `enable_tools` in this conversation already
+/// returned. Asking for one a second time says so rather than restating the schema: the
+/// definition is already in the transcript, and repeating it spends the context twice.
+fn described_tools(conversation: &Conversation) -> HashSet<String> {
     let mut requests = HashSet::new();
-    let mut enabled = HashSet::new();
+    let mut described = HashSet::new();
     for content in conversation
         .messages()
         .iter()
@@ -76,23 +82,30 @@ fn enabled_tools(conversation: &Conversation) -> HashSet<String> {
                 if result.is_error == Some(true) {
                     continue;
                 }
-                let Some(names) = result
-                    .structured_content
-                    .as_ref()
-                    .and_then(|value| value["enabled"].as_array())
-                else {
+                let Some(value) = result.structured_content.as_ref() else {
                     continue;
                 };
-                enabled.extend(
-                    names
-                        .iter()
-                        .filter_map(|name| name.as_str().map(str::to_string)),
-                );
+                // `tools` is the shape a definition comes back in; `enabled` is the
+                // name-only shape older transcripts carry, and it described them too.
+                if let Some(tools) = value["tools"].as_array() {
+                    described.extend(
+                        tools
+                            .iter()
+                            .filter_map(|tool| tool["name"].as_str().map(str::to_string)),
+                    );
+                }
+                if let Some(names) = value["enabled"].as_array() {
+                    described.extend(
+                        names
+                            .iter()
+                            .filter_map(|name| name.as_str().map(str::to_string)),
+                    );
+                }
             }
             _ => {}
         }
     }
-    enabled
+    described
 }
 
 fn platform_notification(result: &CallToolResult) -> Option<rmcp::model::ServerNotification> {
@@ -226,14 +239,18 @@ impl ExtensionSource<Session, ExtensionConfig> for GooseExtensions {
             .into_iter()
             .filter(|tool| !platform_names.contains(tool.name.as_ref()))
             .collect();
-        if self.deferral.applies(&snapshot) {
-            let enabled = session
-                .conversation
-                .as_ref()
-                .map(enabled_tools)
-                .unwrap_or_default();
-            tools
-                .retain(|tool| !self.deferral.defers(tool) || enabled.contains(tool.name.as_ref()));
+        if self.deferral.publishes_deferred_names() {
+            // A withheld schema never enters the tool block — not even after the model
+            // has loaded its definition. The block renders at the head of the prompt and
+            // the head is what the cache holds, so promoting a tool here would throw the
+            // whole prefix away for the one request that discovered it. The name is in
+            // the prompt (see `prompt_parts`) and a call to a name the block does not
+            // carry still dispatches, so the definition travels in the transcript and
+            // the head never moves. `called_without_discovery` is deliberately not
+            // consulted: the roster is the session's capability list and it does not
+            // shrink, or the head would drift for the opposite reason.
+            let none = HashSet::new();
+            tools.retain(|tool| !self.deferral.defers(tool, &none));
         }
         Ok(tools)
     }
@@ -245,6 +262,23 @@ impl ExtensionSource<Session, ExtensionConfig> for GooseExtensions {
         result: ToolCallResult,
     ) -> ToolCallResult {
         traced(session, request, result)
+    }
+
+    /// The withheld tools stay runnable. Their schemas are out of the tool block, but
+    /// their names are in the prompt and their definitions arrive in the transcript, so
+    /// a call is neither a surprise nor a capability the session did not have.
+    async fn callable(&self, _session: &Session, lease: &McpLease) -> Result<Vec<String>> {
+        if !self.deferral.publishes_deferred_names() {
+            return Ok(Vec::new());
+        }
+        let none = HashSet::new();
+        Ok(self
+            .deferral
+            .deferred(lease, &none)
+            .await
+            .into_iter()
+            .map(|tool| tool.name.to_string())
+            .collect())
     }
 
     async fn prompt_parts(
@@ -263,20 +297,52 @@ impl ExtensionSource<Session, ExtensionConfig> for GooseExtensions {
         }
         // HashMap order shuffles across restarts and would bust the prompt cache.
         extensions.sort_by(|a, b| a.name.cmp(&b.name));
-        let defers = self.deferral.applies(&snapshot);
-        let mut parts = extension_prompt_parts(&extensions, defers);
-        if defers {
+        // A provider-native strategy shares the same withholding, but goose
+        // publishes nothing itself: the provider's search tool is how the model
+        // learns the names exist, so listing them here would duplicate it in the
+        // prompt and cost the tokens the strategy is meant to save.
+        let publishes = self.deferral.publishes_deferred_names();
+        let mut parts = extension_prompt_parts(&extensions, publishes);
+        if publishes {
+            // The roster is the head and therefore fixed for the life of the session:
+            // every name in it stays in it. Soft-enabled means exactly this — the name
+            // is callable as it stands, and only its argument schema is withheld.
+            let none = HashSet::new();
             let mut names: Vec<_> = self
                 .deferral
-                .deferred(lease)
+                .deferred(lease, &none)
                 .await
                 .into_iter()
                 .map(|tool| tool.name.to_string())
                 .collect();
             names.sort();
             parts.push(("mcp_tools".to_string(), format!(
-                "MCP tools available to enable: {}. Call enable_tools with exact tool_names before using them. \
-                 Their schemas become available on your next response. Enabling does not execute a tool.",
+                "Tools you can call, by name: {}. Every one of them is callable as it stands. They are missing from \
+                 your tool list because their argument schemas are withheld, not because they are unavailable — so \
+                 call one directly whenever you already know the arguments it takes, and call enable_tools with its \
+                 exact name only when you need to see the arguments it takes. Loading a definition does not make a \
+                 tool callable, and enable_tools does not execute one.",
+                names.join(", ")
+            )));
+        } else if self.deferral.applies(&snapshot) {
+            // The provider publishes only its search tool, so the model knows it
+            // can search but not what exists. goose decided what to withhold, so
+            // goose is the only party that can name it — and on a provider whose
+            // search tool description it cannot edit, the only party that can
+            // say it at all. Sorted for the same reason as the parts above.
+            let keep_loaded = called_without_discovery(session.conversation.as_ref());
+            let mut names = self
+                .deferral
+                .deferred(lease, &keep_loaded)
+                .await
+                .into_iter()
+                .map(|tool| tool.name.to_string())
+                .collect::<Vec<_>>();
+            names.sort();
+            parts.push(("tool_search".to_string(), format!(
+                "Tools whose definitions are not loaded: {}. They exist and are callable: find one with the tool \
+                 search tool before using it (its pattern is a case-insensitive regular expression matched against \
+                 tool names, descriptions and arguments).",
                 names.join(", ")
             )));
         }
@@ -308,14 +374,14 @@ pub(super) fn traced(
 /// Whether MCP tools are listed in the prompt instead of advertised, until
 /// the model enables them with `enable_tools`.
 pub struct ToolDeferral {
-    enabled: bool,
+    strategy: ToolDeferralStrategy,
     always_load_tools: HashSet<String>,
 }
 
 impl ToolDeferral {
-    pub fn new(enabled: bool, always_load_tools: Vec<String>) -> Self {
+    pub fn new(strategy: ToolDeferralStrategy, always_load_tools: Vec<String>) -> Self {
         Self {
-            enabled,
+            strategy,
             always_load_tools: always_load_tools.into_iter().collect(),
         }
     }
@@ -326,44 +392,70 @@ impl ToolDeferral {
             return false;
         }
         let _ = tools;
-        self.enabled
+        self.strategy.defers_tools()
     }
 
-    fn defers(&self, tool: &Tool) -> bool {
-        is_tool_visible_to_model(tool) && !self.always_load_tools.contains(tool.name.as_ref())
+    /// Whether goose publishes the withheld names itself, with `enable_tools`
+    /// and the prompt part that lists them. A provider-native strategy does
+    /// not: its search tool is the way back to the schemas.
+    fn publishes_deferred_names(&self) -> bool {
+        self.strategy.defers_tools() && !self.strategy.is_provider_native()
     }
 
-    async fn deferred(&self, lease: &McpLease) -> Vec<Tool> {
+    fn defers(&self, tool: &Tool, keep_loaded: &HashSet<String>) -> bool {
+        is_tool_visible_to_model(tool)
+            && !self.always_load_tools.contains(tool.name.as_ref())
+            && !keep_loaded.contains(tool.name.as_ref())
+            && !takes_no_arguments(tool)
+    }
+
+    async fn deferred(&self, lease: &McpLease, keep_loaded: &HashSet<String>) -> Vec<Tool> {
         lease
             .tools()
             .await
             .into_iter()
-            .filter(|tool| self.defers(tool))
+            .filter(|tool| self.defers(tool, keep_loaded))
             .collect()
     }
 }
 
+/// A tool that takes no arguments has nothing to withhold: its schema is a name, a
+/// description and an empty `properties`, which costs almost nothing to declare.
+///
+/// Deferring it costs a turn *every* time, and on the engine served here it costs more
+/// than that — an undeclared zero-argument call is never emitted. Measured against
+/// ERNIE-5.5-Flash with the definition in the transcript: `properties: {}` re-requests
+/// the definition on every hop of a four-hop loop, whether the roster spells the name
+/// bare or as `name()`, and whether or not the result says "call it with {}". Give the
+/// same tool one optional property and the call is emitted immediately; declare it in
+/// the tool block and the call is emitted immediately. So: no properties, no deferral.
+fn takes_no_arguments(tool: &Tool) -> bool {
+    tool.input_schema
+        .get("properties")
+        .and_then(|properties| properties.as_object())
+        .is_none_or(|properties| properties.is_empty())
+}
+
 /// Advertises and answers `enable_tools` while [`ToolDeferral`] applies.
 pub struct ToolDeferralOperation {
-    services: Arc<StateMachineServices>,
     tools: Arc<StdMutex<Option<Arc<ToolSnapshot>>>>,
     deferral: Arc<ToolDeferral>,
 }
 
 impl ToolDeferralOperation {
     pub fn new(
-        services: Arc<StateMachineServices>,
         tools: Arc<StdMutex<Option<Arc<ToolSnapshot>>>>,
         deferral: Arc<ToolDeferral>,
     ) -> Self {
-        Self {
-            services,
-            tools,
-            deferral,
-        }
+        Self { tools, deferral }
     }
 
-    async fn enable_tools(&self, lease: &McpLease, call: &CallToolRequestParams) -> CallToolResult {
+    async fn enable_tools(
+        &self,
+        lease: &McpLease,
+        call: &CallToolRequestParams,
+        described: &HashSet<String>,
+    ) -> CallToolResult {
         let params = serde_json::from_value::<EnableToolsParams>(serde_json::Value::Object(
             call.arguments.clone().unwrap_or_default(),
         ));
@@ -384,12 +476,74 @@ impl ToolDeferralOperation {
             .iter()
             .find(|name| !tools.iter().any(|tool| tool.name == name.as_str()))
         {
-            return CallToolResult::error(vec![ContentBlock::text(format!(
-                "Unknown MCP tool: {name}"
-            ))]);
+            let close = nearest_names(&tools, name);
+            return CallToolResult::error(vec![ContentBlock::text(if close.is_empty() {
+                format!("Unknown MCP tool: {name}")
+            } else {
+                format!(
+                    "Unknown MCP tool: {name}. The closest names are: {}.",
+                    close.join(", ")
+                )
+            })]);
         }
-        CallToolResult::structured(serde_json::json!({"enabled": params.tool_names}))
+        // The definition is the answer, and it lands in the transcript as an ordinary
+        // tool result: an append at the tail, which costs the prefix nothing. It is not
+        // what makes the tool callable — the name was callable when the roster listed it
+        // — so nothing here changes the tool block, and asking again for a definition the
+        // transcript already holds says so instead of restating it.
+        let mut entries = Vec::with_capacity(params.tool_names.len());
+        for name in &params.tool_names {
+            if described.contains(name) {
+                entries.push(serde_json::json!({"name": name, "already_returned": true}));
+                continue;
+            }
+            let tool = tools
+                .iter()
+                .find(|tool| tool.name == name.as_str())
+                .expect("every requested name was found above");
+            entries.push(serde_json::json!({
+                "name": name,
+                "description": tool.description.as_deref().unwrap_or_default(),
+                "input_schema": serde_json::Value::Object(tool.input_schema.as_ref().clone()),
+            }));
+        }
+        CallToolResult::structured(serde_json::json!({
+            "tools": entries,
+            "note": "Call these by name exactly as written. They are callable whether or not they appear in your \
+                     tool list; that list only carries the schemas of tools that were loaded up front.",
+        }))
     }
+}
+
+/// The names closest to `name`, for a misspelling in the roster: a 300-name list on a
+/// slow model is worth one hop, not two. Case-insensitive, ranked by how much of the
+/// name is shared, and silent when nothing is plausibly close.
+fn nearest_names(tools: &[Tool], name: &str) -> Vec<String> {
+    let wanted = name.to_ascii_lowercase();
+    let mut scored: Vec<(usize, String)> = tools
+        .iter()
+        .filter_map(|tool| {
+            let candidate = tool.name.to_ascii_lowercase();
+            let shared = longest_common_prefix(&wanted, &candidate)
+                + longest_common_suffix(&wanted, &candidate);
+            (shared >= 4 || candidate.contains(&wanted) || wanted.contains(&candidate))
+                .then_some((shared, tool.name.to_string()))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().take(3).map(|(_, name)| name).collect()
+}
+
+fn longest_common_prefix(a: &str, b: &str) -> usize {
+    a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count()
+}
+
+fn longest_common_suffix(a: &str, b: &str) -> usize {
+    a.bytes()
+        .rev()
+        .zip(b.bytes().rev())
+        .take_while(|(x, y)| x == y)
+        .count()
 }
 
 #[async_trait]
@@ -398,9 +552,8 @@ impl Operation<Session, GooseEffect> for ToolDeferralOperation {
         "tool_deferral"
     }
 
-    async fn inference_tools(&self, session: &Session) -> Result<Vec<Tool>> {
-        let snapshot = ToolSnapshot::for_session(&self.tools, &self.services, &session.id).await?;
-        Ok(if self.deferral.applies(&snapshot) {
+    async fn inference_tools(&self, _session: &Session) -> Result<Vec<Tool>> {
+        Ok(if self.deferral.publishes_deferred_names() {
             vec![enable_tools_tool()?]
         } else {
             Vec::new()
@@ -432,16 +585,17 @@ impl Operation<Session, GooseEffect> for ToolDeferralOperation {
             .lock()
             .expect("tool snapshot unavailable")
             .clone();
-        let Some(tools) = tools.filter(|tools| self.deferral.applies(tools)) else {
+        let Some(tools) = tools.filter(|_| self.deferral.publishes_deferred_names()) else {
             return not_applicable();
         };
         let mut response = Message::user();
+        let described = described_tools(conversation);
         for (request, _) in requests {
             let call = request
                 .tool_call
                 .as_ref()
                 .expect("selected calls are parsed");
-            let result = self.enable_tools(&tools.mcp, call).await;
+            let result = self.enable_tools(&tools.mcp, call, &described).await;
             response.add_tool_response_with_metadata(
                 request.id,
                 Ok(result),
@@ -646,6 +800,22 @@ impl ToolExecution {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tool_with_no_arguments_is_never_deferred() {
+        let deferral = ToolDeferral::new(ToolDeferralStrategy::Lookup, Vec::new());
+        let none = HashSet::new();
+        let schema = |json: serde_json::Value| json.as_object().expect("an object").clone();
+        let no_arguments = schema(serde_json::json!({"type": "object", "properties": {}}));
+        let takes_one = schema(serde_json::json!({
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"]
+        }));
+        // nothing to withhold, and an undeclared zero-argument call is never emitted
+        assert!(!deferral.defers(&Tool::new("now", "The time.", no_arguments), &none));
+        assert!(deferral.defers(&Tool::new("search", "Find it.", takes_one), &none));
+    }
 
     #[test]
     fn extension_prompt_parts_render_one_block_per_extension() {
