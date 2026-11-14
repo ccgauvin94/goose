@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -28,6 +29,7 @@ use crate::agents::state_machine::{
     UnhandledToolCallsOperation, NO_SKILLS_HELP,
 };
 use crate::agents::subagent_handler::ForegroundSubagentRunner;
+use crate::agents::tool_deferral::ToolDeferralStrategy;
 use crate::agents::tool_execution::DECLINED_RESPONSE;
 use crate::agents::tool_snapshot::ToolSnapshot;
 use crate::agents::StateMachineServices;
@@ -46,7 +48,7 @@ pub(crate) struct StateMachineConfig<'a> {
     pub(crate) standalone_compaction: bool,
     pub(crate) tool_call_cutoff: usize,
     pub(crate) tool_pair_summarization: bool,
-    pub(crate) defer_tools: bool,
+    pub(crate) deferral: ToolDeferralStrategy,
     pub(crate) always_load_tools: Vec<String>,
     pub(crate) session_manager: Arc<SessionManager>,
     pub(crate) services: Arc<StateMachineServices>,
@@ -112,7 +114,7 @@ pub(crate) fn build_state_machine(
         standalone_compaction,
         tool_call_cutoff,
         tool_pair_summarization,
-        defer_tools,
+        deferral,
         always_load_tools,
         session_manager,
         services,
@@ -130,7 +132,10 @@ pub(crate) fn build_state_machine(
         context_relevance,
     } = config;
     let manages_own_context = provider.manages_own_context();
-    let deferral = Arc::new(ToolDeferral::new(defer_tools, always_load_tools));
+    // The preparer takes the strategy and the pin list; the operations take the
+    // built helper, which needs the same two things.
+    let always_load: HashSet<String> = always_load_tools.iter().cloned().collect();
+    let tool_deferral = Arc::new(ToolDeferral::new(deferral, always_load_tools));
 
     let skills: Arc<dyn Operation<Session, GooseEffect> + '_> = Arc::new(
         SkillOperation::new(Arc::new(GooseSkillSource)).with_no_skills_help(NO_SKILLS_HELP),
@@ -195,12 +200,11 @@ pub(crate) fn build_state_machine(
         Arc::new(ExtensionOperation::new(Arc::new(GooseExtensions::new(
             Arc::clone(&services),
             Arc::clone(&tool_snapshot),
-            Arc::clone(&deferral),
+            Arc::clone(&tool_deferral),
         )))),
         Arc::new(ToolDeferralOperation::new(
-            Arc::clone(&services),
             Arc::clone(&tool_snapshot),
-            deferral,
+            tool_deferral,
         )),
         Arc::new(UnhandledToolCallsOperation::new()),
         Arc::new(
@@ -233,6 +237,8 @@ pub(crate) fn build_state_machine(
         tool_snapshot,
         tool_inspection_manager,
         context_limit,
+        deferral,
+        always_load_tools: always_load,
     };
     let inference_provider = Arc::new(GooseInferenceProvider::new(provider));
     let inference = Arc::new(

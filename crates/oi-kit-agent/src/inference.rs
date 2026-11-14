@@ -1,6 +1,6 @@
 //! Provider inference operation for the unrolled agent loop.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::Result;
@@ -15,6 +15,7 @@ use oi_kit_provider_types::conversation::{
 };
 use oi_kit_provider_types::errors::ProviderError;
 use oi_kit_provider_types::model::ModelConfig;
+use serde_json::{json, Value};
 use tracing_futures::Instrument;
 
 use crate::machine::MachineSession;
@@ -29,6 +30,36 @@ pub struct PreparedInferenceRequest {
     pub system_prompt: String,
     pub tools: Vec<rmcp::model::Tool>,
     pub additional_messages: Vec<Message>,
+    /// Tool names whose schemas the provider, not goose, should let the model
+    /// discover. `None` leaves the request exactly as configured.
+    pub deferred_tools: Option<Vec<String>>,
+    /// Tool names the model may call even though this request does not advertise
+    /// them — a schema withheld for the cache's sake, not a capability withheld.
+    /// A call to one is answered normally; anything else unadvertised still gets
+    /// the "was not available in this request" reply, so this is the allowlist.
+    pub permitted_tools: Option<Vec<String>>,
+}
+
+/// Anthropic's request `type` for its regex tool-search tool. Declaring it is
+/// what tells the model that the deferred schemas can be found at all.
+pub const ANTHROPIC_TOOL_SEARCH_TYPE: &str = "tool_search_tool_regex_20251119";
+
+/// A copy of `config` that asks the provider to hand the model these schemas on
+/// demand instead of up front. Anything else is returned unchanged, so a request
+/// that does not defer stays byte-identical.
+pub fn with_deferred_tool_schemas(
+    config: &ModelConfig,
+    deferred: Option<&[String]>,
+) -> ModelConfig {
+    let Some(names) = deferred.filter(|names| !names.is_empty()) else {
+        return config.clone();
+    };
+    let mut config = config.clone();
+    let params: &mut HashMap<String, Value> =
+        config.request_params.get_or_insert_with(HashMap::new);
+    params.insert("defer_tool_schemas".to_string(), json!(names));
+    params.insert("tool_search".to_string(), json!(ANTHROPIC_TOOL_SEARCH_TYPE));
+    config
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
@@ -66,6 +97,8 @@ impl<S: MaybeSync> InferenceRequestPreparer<S> for IdentityInferenceRequestPrepa
                 .join("\n\n"),
             tools: input.tools,
             additional_messages: Vec::new(),
+            deferred_tools: None,
+            permitted_tools: None,
         })
     }
 }
@@ -228,6 +261,7 @@ pub fn record_chat_usage(span: &tracing::Span, usage: &ProviderUsage) {
 fn unadvertised_tool_responses(
     reply: &Conversation,
     tools: &[rmcp::model::Tool],
+    permitted: Option<&[String]>,
 ) -> Option<Message> {
     let mut available_tools = tools
         .iter()
@@ -236,6 +270,7 @@ fn unadvertised_tool_responses(
     available_tools.sort_unstable();
     available_tools.dedup();
     let available_tools = available_tools.join(", ");
+    let permitted = permitted.unwrap_or_default();
     let mut tool_responses = Message::user();
     for request in reply
         .iter()
@@ -247,7 +282,12 @@ fn unadvertised_tool_responses(
         let Ok(tool_call) = &request.tool_call else {
             continue;
         };
-        if !tools.iter().any(|tool| tool.name == tool_call.name) {
+        // Withheld from this request, but named in the prompt and therefore callable:
+        // the definition is in the transcript, and only the schema was held back.
+        let is_permitted = permitted
+            .iter()
+            .any(|name| name.as_str() == tool_call.name.as_ref());
+        if !is_permitted && !tools.iter().any(|tool| tool.name == tool_call.name) {
             add_error_response(
                 &mut tool_responses,
                 request,
@@ -423,8 +463,14 @@ impl<'a, S: MaybeSync, E: InferenceEffect> InferenceRunner<'a, S, E> {
         emit.message(message);
     }
 
-    fn answer_unadvertised_tool_calls(&self, tools: &[rmcp::model::Tool], emit: &Emitter) {
-        let unadvertised = unadvertised_tool_responses(&self.output().accumulator, tools);
+    fn answer_unadvertised_tool_calls(
+        &self,
+        tools: &[rmcp::model::Tool],
+        permitted: Option<&[String]>,
+        emit: &Emitter,
+    ) {
+        let unadvertised =
+            unadvertised_tool_responses(&self.output().accumulator, tools, permitted);
         if let Some(tool_responses) = unadvertised {
             self.emit_message(tool_responses, emit);
         }
@@ -434,12 +480,13 @@ impl<'a, S: MaybeSync, E: InferenceEffect> InferenceRunner<'a, S, E> {
         &self,
         err: &ProviderError,
         tools: &[rmcp::model::Tool],
+        permitted: Option<&[String]>,
         operation_logs: &mut Vec<String>,
         hide_response: bool,
         emit: &Emitter,
     ) -> Result<OperationResult<E>> {
         if !hide_response {
-            self.answer_unadvertised_tool_calls(tools, emit);
+            self.answer_unadvertised_tool_calls(tools, permitted, emit);
         }
         tracing::Span::current().record("error.type", err.telemetry_type());
         tracing::error!("LLM provider error: {err}");
@@ -523,10 +570,15 @@ impl<S: MachineSession, E: InferenceEffect> Inference<S, E> for InferenceRunner<
                 system_prompt,
                 tools,
                 additional_messages,
+                deferred_tools,
+                permitted_tools,
             } = self
                 .request_preparer
                 .prepare(session, conversation, input)
                 .await?;
+
+            let provider_model_config =
+                with_deferred_tool_schemas(&model_config, deferred_tools.as_deref());
 
             for message in &additional_messages {
                 messages_for_provider.push(message.clone());
@@ -555,7 +607,7 @@ impl<S: MachineSession, E: InferenceEffect> Inference<S, E> for InferenceRunner<
             let stream = self
                 .provider
                 .stream(
-                    &model_config,
+                    &provider_model_config,
                     &system_prompt,
                     conversation_for_provider.messages(),
                     &tools,
@@ -568,6 +620,7 @@ impl<S: MachineSession, E: InferenceEffect> Inference<S, E> for InferenceRunner<
                     return self.error_outcome(
                         &err,
                         &tools,
+                        permitted_tools.as_deref(),
                         &mut operation_logs,
                         hide_response,
                         emit,
@@ -598,6 +651,7 @@ impl<S: MachineSession, E: InferenceEffect> Inference<S, E> for InferenceRunner<
                         return self.error_outcome(
                             &err,
                             &tools,
+                            permitted_tools.as_deref(),
                             &mut operation_logs,
                             hide_response,
                             emit,
@@ -642,7 +696,7 @@ impl<S: MachineSession, E: InferenceEffect> Inference<S, E> for InferenceRunner<
                 self.output().accumulator = Conversation::new_unvalidated([message]);
             }
             if !hide_response {
-                self.answer_unadvertised_tool_calls(&tools, emit);
+                self.answer_unadvertised_tool_calls(&tools, permitted_tools.as_deref(), emit);
             }
             applied(self.take_output())
         }
@@ -695,5 +749,47 @@ mod tests {
     #[test]
     fn whitespace_only_text_is_an_empty_response() {
         assert!(is_empty_response(&Message::assistant().with_text(" \n\t ")));
+    }
+
+    fn configured_model() -> ModelConfig {
+        let mut config = ModelConfig::new("claude-sonnet-4-5");
+        config.request_params = Some(HashMap::from([("cache_ttl".to_string(), json!("1h"))]));
+        config
+    }
+
+    #[test]
+    fn a_request_that_defers_nothing_is_untouched() {
+        let config = configured_model();
+        let empty: Vec<String> = Vec::new();
+        for deferred in [None, Some(empty.as_slice())] {
+            let stamped = with_deferred_tool_schemas(&config, deferred);
+            assert_eq!(stamped.request_params, config.request_params);
+            assert_eq!(stamped.model_name, config.model_name);
+        }
+    }
+
+    #[test]
+    fn deferred_names_are_stamped_with_the_search_tool() {
+        let config = configured_model();
+        let names = vec![
+            "calculator__add".to_string(),
+            "calculator__divide".to_string(),
+        ];
+        let stamped = with_deferred_tool_schemas(&config, Some(&names));
+        let params = stamped.request_params.as_ref().expect("request params");
+        assert_eq!(
+            params["defer_tool_schemas"],
+            json!(["calculator__add", "calculator__divide"])
+        );
+        assert_eq!(params["tool_search"], json!(ANTHROPIC_TOOL_SEARCH_TYPE));
+        // configured params survive, and the shared config is left alone
+        assert_eq!(params["cache_ttl"], json!("1h"));
+        assert_eq!(stamped.model_name, config.model_name);
+        assert!(config
+            .request_params
+            .as_ref()
+            .expect("request params")
+            .get("defer_tool_schemas")
+            .is_none());
     }
 }
