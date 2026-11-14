@@ -15,6 +15,7 @@ use crate::agents::extension::{ExtensionConfig, ExtensionInfo};
 use crate::agents::extension_manager::McpLease;
 use crate::agents::extension_runtime::{ExtensionSource, ToolCallBatch};
 use crate::agents::reply_parts::is_tool_visible_to_model;
+use crate::agents::tool_deferral::ToolDeferralStrategy;
 use crate::agents::state_machine::{
     applied, messages_since_kickoff, not_applicable, Emitter, GooseEffect, Operation,
     OperationResult,
@@ -308,14 +309,14 @@ pub(super) fn traced(
 /// Whether MCP tools are listed in the prompt instead of advertised, until
 /// the model enables them with `enable_tools`.
 pub struct ToolDeferral {
-    enabled: bool,
+    strategy: ToolDeferralStrategy,
     always_load_tools: HashSet<String>,
 }
 
 impl ToolDeferral {
-    pub fn new(enabled: bool, always_load_tools: Vec<String>) -> Self {
+    pub fn new(strategy: ToolDeferralStrategy, always_load_tools: Vec<String>) -> Self {
         Self {
-            enabled,
+            strategy,
             always_load_tools: always_load_tools.into_iter().collect(),
         }
     }
@@ -326,7 +327,15 @@ impl ToolDeferral {
             return false;
         }
         let _ = tools;
-        self.enabled
+        self.strategy.defers_tools()
+    }
+
+    /// Whether goose publishes the withheld names itself, with `enable_tools`
+    /// and the prompt part that lists them. A provider-native strategy does
+    /// not: its search tool is the way back to the schemas.
+    fn publishes_deferred_names(&self) -> bool {
+        self.strategy.defers_tools() && !self.strategy.is_provider_native()
+    }
     }
 
     fn defers(&self, tool: &Tool) -> bool {
