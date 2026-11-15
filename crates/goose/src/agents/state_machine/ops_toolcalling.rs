@@ -265,8 +265,13 @@ impl ExtensionSource<Session, ExtensionConfig> for GooseExtensions {
         // HashMap order shuffles across restarts and would bust the prompt cache.
         extensions.sort_by(|a, b| a.name.cmp(&b.name));
         let defers = self.deferral.applies(&snapshot);
-        let mut parts = extension_prompt_parts(&extensions, defers);
-        if defers {
+        // A provider-native strategy shares the same withholding, but goose
+        // publishes nothing itself: the provider's search tool is how the model
+        // learns the names exist, so listing them here would duplicate it in the
+        // prompt and cost the tokens the strategy is meant to save.
+        let publishes = self.deferral.publishes_deferred_names();
+        let mut parts = extension_prompt_parts(&extensions, publishes);
+        if publishes {
             let mut names: Vec<_> = self
                 .deferral
                 .deferred(lease)
