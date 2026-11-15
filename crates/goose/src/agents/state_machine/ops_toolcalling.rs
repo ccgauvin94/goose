@@ -20,12 +20,13 @@ use crate::agents::state_machine::ops_llm::{ADVERTISED_TOOLS_NOTE, LLM_OPERATION
 use crate::agents::state_machine::ops_recipe::final_output_called_with_other_tools;
 use crate::agents::state_machine::ops_skills::LOAD_SKILL_TOOL_NAME;
 use crate::agents::state_machine::post_tool_hook::run_post_tool_call_hook;
-use crate::agents::tool_deferral::{deferred_tool_names, ToolDeferralStrategy};
 use crate::agents::state_machine::{
     applied, messages_since_kickoff, not_applicable, yielded_with, ConversationEffect, Emitter,
     GooseEffect, Operation, OperationResult, SlashCommand,
 };
-use crate::agents::tool_deferral::{deferred_tool_names, ToolDeferralStrategy};
+use crate::agents::tool_deferral::{
+    called_without_discovery, deferred_tool_names, ToolDeferralStrategy,
+};
 use crate::agents::tool_execution::{
     tool_stream, ToolCallResult, ToolStreamItem, CHAT_MODE_TOOL_SKIPPED_RESPONSE,
 };
@@ -909,10 +910,12 @@ impl Operation<Session, GooseEffect> for ToolExecutionOperation {
         let lease = self.lease(session).await?;
         let mut tools = lease.tools_excluding(crate::skills::EXTENSION_NAME).await;
         if self.defers_tools(&lease) && !self.deferral.is_provider_native() {
-            let deferred: HashSet<_> = deferred_tool_names(&lease, &self.always_load_tools)
-                .await
-                .into_iter()
-                .collect();
+            let keep_loaded = called_without_discovery(session.conversation.as_ref());
+            let deferred: HashSet<_> =
+                deferred_tool_names(&lease, &self.always_load_tools, &keep_loaded)
+                    .await
+                    .into_iter()
+                    .collect();
             let enabled = session
                 .conversation
                 .as_ref()
@@ -973,7 +976,9 @@ impl Operation<Session, GooseEffect> for ToolExecutionOperation {
             self.defers_tools(&lease),
         ));
         if self.publishes_deferred_names(&lease) {
-            let mut names = deferred_tool_names(&lease, &self.always_load_tools).await;
+            let keep_loaded = called_without_discovery(session.conversation.as_ref());
+            let mut names =
+                deferred_tool_names(&lease, &self.always_load_tools, &keep_loaded).await;
             names.sort();
             prompt_parts.push(("mcp_tools".to_string(), format!(
                 "MCP tools available to enable: {}. Call enable_tools with exact tool_names before using them. \
@@ -984,7 +989,9 @@ impl Operation<Session, GooseEffect> for ToolExecutionOperation {
             // The provider publishes only the search tool, so the model would be guessing at what exists. goose
             // decided what to withhold, so goose is the only party that can say it — and on a provider whose
             // search tool description it cannot edit (Anthropic's own), the only party that can say it at all.
-            let mut names = deferred_tool_names(&lease, &self.always_load_tools).await;
+            let keep_loaded = called_without_discovery(session.conversation.as_ref());
+            let mut names =
+                deferred_tool_names(&lease, &self.always_load_tools, &keep_loaded).await;
             names.sort();
             prompt_parts.push(("tool_search".to_string(), format!(
                 "Tools whose definitions are not loaded: {}. They exist and are callable: find one with the tool \
