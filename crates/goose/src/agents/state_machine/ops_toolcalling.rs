@@ -233,8 +233,10 @@ impl ExtensionSource<Session, ExtensionConfig> for GooseExtensions {
                 .as_ref()
                 .map(enabled_tools)
                 .unwrap_or_default();
-            tools
-                .retain(|tool| !self.deferral.defers(tool) || enabled.contains(tool.name.as_ref()));
+            let keep_loaded = called_without_discovery(session.conversation.as_ref());
+            tools.retain(|tool| {
+                !self.deferral.defers(tool, &keep_loaded) || enabled.contains(tool.name.as_ref())
+            });
         }
         Ok(tools)
     }
@@ -272,9 +274,10 @@ impl ExtensionSource<Session, ExtensionConfig> for GooseExtensions {
         let publishes = self.deferral.publishes_deferred_names();
         let mut parts = extension_prompt_parts(&extensions, publishes);
         if publishes {
+            let keep_loaded = called_without_discovery(session.conversation.as_ref());
             let mut names: Vec<_> = self
                 .deferral
-                .deferred(lease)
+                .deferred(lease, &keep_loaded)
                 .await
                 .into_iter()
                 .map(|tool| tool.name.to_string())
@@ -341,18 +344,19 @@ impl ToolDeferral {
     fn publishes_deferred_names(&self) -> bool {
         self.strategy.defers_tools() && !self.strategy.is_provider_native()
     }
+
+    fn defers(&self, tool: &Tool, keep_loaded: &HashSet<String>) -> bool {
+        is_tool_visible_to_model(tool)
+            && !self.always_load_tools.contains(tool.name.as_ref())
+            && !keep_loaded.contains(tool.name.as_ref())
     }
 
-    fn defers(&self, tool: &Tool) -> bool {
-        is_tool_visible_to_model(tool) && !self.always_load_tools.contains(tool.name.as_ref())
-    }
-
-    async fn deferred(&self, lease: &McpLease) -> Vec<Tool> {
+    async fn deferred(&self, lease: &McpLease, keep_loaded: &HashSet<String>) -> Vec<Tool> {
         lease
             .tools()
             .await
             .into_iter()
-            .filter(|tool| self.defers(tool))
+            .filter(|tool| self.defers(tool, keep_loaded))
             .collect()
     }
 }
