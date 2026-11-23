@@ -132,7 +132,10 @@ pub(crate) fn build_state_machine(
         context_relevance,
     } = config;
     let manages_own_context = provider.manages_own_context();
-    let deferral = Arc::new(ToolDeferral::new(deferral, always_load_tools));
+    // The preparer takes the strategy and the pin list; the operations take the
+    // built helper, which needs the same two things.
+    let always_load: HashSet<String> = always_load_tools.iter().cloned().collect();
+    let tool_deferral = Arc::new(ToolDeferral::new(deferral, always_load_tools));
 
     let skills: Arc<dyn Operation<Session, GooseEffect> + '_> = Arc::new(
         SkillOperation::new(Arc::new(GooseSkillSource)).with_no_skills_help(NO_SKILLS_HELP),
@@ -197,12 +200,12 @@ pub(crate) fn build_state_machine(
         Arc::new(ExtensionOperation::new(Arc::new(GooseExtensions::new(
             Arc::clone(&services),
             Arc::clone(&tool_snapshot),
-            Arc::clone(&deferral),
+            Arc::clone(&tool_deferral),
         )))),
         Arc::new(ToolDeferralOperation::new(
             Arc::clone(&services),
             Arc::clone(&tool_snapshot),
-            deferral,
+            tool_deferral,
         )),
         Arc::new(UnhandledToolCallsOperation::new()),
         Arc::new(

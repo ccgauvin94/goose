@@ -912,7 +912,7 @@ impl StateMachineServices {
     pub(crate) fn turn_settings(
         &self,
         provider: &dyn Provider,
-        model_config: &goose_providers::model::ModelConfig,
+        model_config: &oi_kit_providers::model::ModelConfig,
     ) -> TurnSettings {
         match &self.turn_settings {
             Some(settings) => settings.clone(),

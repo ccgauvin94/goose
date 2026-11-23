@@ -10,7 +10,6 @@ pub use goose_acp_types::custom_requests::{
 };
 
 use crate::agents::extension_manager::get_tool_owner;
-use crate::agents::state_machine::enrich_unclaimed_tool_errors;
 use crate::agents::tool_deferral::{called_without_discovery, deferred_tool_names};
 use crate::agents::{PromptManager, SessionConfig, StateMachineServices};
 use crate::conversation::message::{Message, MessageContent};
@@ -122,7 +121,7 @@ impl StateMachineServices {
                 false
             }
         };
-        let tool_snapshot = Arc::new(std::sync::Mutex::new(Some(Arc::new(lease))));
+        let tool_snapshot = Arc::new(std::sync::Mutex::new(Some(Arc::new(lease.clone()))));
 
         let mut next_messages = session
             .conversation
