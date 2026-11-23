@@ -15,7 +15,9 @@ use crate::agents::extension::{ExtensionConfig, ExtensionInfo};
 use crate::agents::extension_manager::McpLease;
 use crate::agents::extension_runtime::{ExtensionSource, ToolCallBatch};
 use crate::agents::reply_parts::is_tool_visible_to_model;
-use crate::agents::tool_deferral::ToolDeferralStrategy;
+use crate::agents::tool_deferral::{
+    called_without_discovery, ToolDeferralStrategy,
+};
 use crate::agents::state_machine::{
     applied, messages_since_kickoff, not_applicable, Emitter, GooseEffect, Operation,
     OperationResult,
@@ -227,7 +229,7 @@ impl ExtensionSource<Session, ExtensionConfig> for GooseExtensions {
             .into_iter()
             .filter(|tool| !platform_names.contains(tool.name.as_ref()))
             .collect();
-        if self.deferral.applies(&snapshot) {
+        if self.deferral.publishes_deferred_names() {
             let enabled = session
                 .conversation
                 .as_ref()
@@ -266,7 +268,6 @@ impl ExtensionSource<Session, ExtensionConfig> for GooseExtensions {
         }
         // HashMap order shuffles across restarts and would bust the prompt cache.
         extensions.sort_by(|a, b| a.name.cmp(&b.name));
-        let defers = self.deferral.applies(&snapshot);
         // A provider-native strategy shares the same withholding, but goose
         // publishes nothing itself: the provider's search tool is how the model
         // learns the names exist, so listing them here would duplicate it in the
@@ -286,6 +287,27 @@ impl ExtensionSource<Session, ExtensionConfig> for GooseExtensions {
             parts.push(("mcp_tools".to_string(), format!(
                 "MCP tools available to enable: {}. Call enable_tools with exact tool_names before using them. \
                  Their schemas become available on your next response. Enabling does not execute a tool.",
+                names.join(", ")
+            )));
+        } else if self.deferral.applies(&snapshot) {
+            // The provider publishes only its search tool, so the model knows it
+            // can search but not what exists. goose decided what to withhold, so
+            // goose is the only party that can name it — and on a provider whose
+            // search tool description it cannot edit, the only party that can
+            // say it at all. Sorted for the same reason as the parts above.
+            let keep_loaded = called_without_discovery(session.conversation.as_ref());
+            let mut names = self
+                .deferral
+                .deferred(lease, &keep_loaded)
+                .await
+                .into_iter()
+                .map(|tool| tool.name.to_string())
+                .collect::<Vec<_>>();
+            names.sort();
+            parts.push(("tool_search".to_string(), format!(
+                "Tools whose definitions are not loaded: {}. They exist and are callable: find one with the tool \
+                 search tool before using it (its pattern is a case-insensitive regular expression matched against \
+                 tool names, descriptions and arguments).",
                 names.join(", ")
             )));
         }
@@ -418,7 +440,7 @@ impl Operation<Session, GooseEffect> for ToolDeferralOperation {
 
     async fn inference_tools(&self, session: &Session) -> Result<Vec<Tool>> {
         let snapshot = ToolSnapshot::for_session(&self.tools, &self.services, &session.id).await?;
-        Ok(if self.deferral.applies(&snapshot) {
+        Ok(if self.deferral.publishes_deferred_names() {
             vec![enable_tools_tool()?]
         } else {
             Vec::new()
@@ -450,7 +472,7 @@ impl Operation<Session, GooseEffect> for ToolDeferralOperation {
             .lock()
             .expect("tool snapshot unavailable")
             .clone();
-        let Some(tools) = tools.filter(|tools| self.deferral.applies(tools)) else {
+        let Some(tools) = tools.filter(|tools| self.deferral.publishes_deferred_names()) else {
             return not_applicable();
         };
         let mut response = Message::user();
