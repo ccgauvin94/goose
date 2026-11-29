@@ -408,6 +408,7 @@ impl ToolDeferral {
         is_tool_visible_to_model(tool)
             && !self.always_load_tools.contains(tool.name.as_ref())
             && !keep_loaded.contains(tool.name.as_ref())
+            && !takes_no_arguments(tool)
     }
 
     async fn deferred(&self, lease: &McpLease, keep_loaded: &HashSet<String>) -> Vec<Tool> {
@@ -418,6 +419,23 @@ impl ToolDeferral {
             .filter(|tool| self.defers(tool, keep_loaded))
             .collect()
     }
+}
+
+/// A tool that takes no arguments has nothing to withhold: its schema is a name, a
+/// description and an empty `properties`, which costs almost nothing to declare.
+///
+/// Deferring it costs a turn *every* time, and on the engine served here it costs more
+/// than that — an undeclared zero-argument call is never emitted. Measured against
+/// ERNIE-5.5-Flash with the definition in the transcript: `properties: {}` re-requests
+/// the definition on every hop of a four-hop loop, whether the roster spells the name
+/// bare or as `name()`, and whether or not the result says "call it with {}". Give the
+/// same tool one optional property and the call is emitted immediately; declare it in
+/// the tool block and the call is emitted immediately. So: no properties, no deferral.
+fn takes_no_arguments(tool: &Tool) -> bool {
+    tool.input_schema
+        .get("properties")
+        .and_then(|properties| properties.as_object())
+        .is_none_or(|properties| properties.is_empty())
 }
 
 /// Advertises and answers `enable_tools` while [`ToolDeferral`] applies.
@@ -781,6 +799,22 @@ impl ToolExecution {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tool_with_no_arguments_is_never_deferred() {
+        let deferral = ToolDeferral::new(ToolDeferralStrategy::Lookup, Vec::new());
+        let none = HashSet::new();
+        let schema = |json: serde_json::Value| json.as_object().expect("an object").clone();
+        let no_arguments = schema(serde_json::json!({"type": "object", "properties": {}}));
+        let takes_one = schema(serde_json::json!({
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"]
+        }));
+        // nothing to withhold, and an undeclared zero-argument call is never emitted
+        assert!(!deferral.defers(&Tool::new("now", "The time.", no_arguments), &none));
+        assert!(deferral.defers(&Tool::new("search", "Find it.", takes_one), &none));
+    }
 
     #[test]
     fn extension_prompt_parts_render_one_block_per_extension() {
