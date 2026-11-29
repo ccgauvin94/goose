@@ -1812,6 +1812,22 @@ mod tests {
         assert_eq!(spec[0]["content"][0]["type"], "thinking");
     }
 
+    fn three_tools() -> Vec<Tool> {
+        ["get_weather", "send_email", "search_files"]
+            .into_iter()
+            .map(|name| Tool::new(name, name, object!({ "type": "object" })))
+            .collect()
+    }
+
+    #[test]
+    fn every_declared_tool_travels_with_its_schema() {
+        // A withheld schema is not in the request at all: goose marks it and drops it
+        // before this point, so the formatter has nothing to mark or hide.
+        let specs = format_tools(&three_tools(), &AnthropicFormatOptions::default());
+        assert_eq!(specs.len(), 3);
+        assert!(specs.iter().all(|spec| spec.get("defer_loading").is_none()));
+    }
+
     #[test]
     fn test_tools_to_anthropic_spec() {
         let tools = vec![

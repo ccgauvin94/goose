@@ -19,7 +19,7 @@ use crate::agents::state_machine::{
     applied, messages_since_kickoff, not_applicable, Emitter, GooseEffect, Operation,
     OperationResult,
 };
-use crate::agents::tool_deferral::{called_without_discovery, ToolDeferralStrategy};
+use crate::agents::tool_deferral::ToolDeferralStrategy;
 use crate::agents::tool_execution::ToolCallResult;
 use crate::agents::tool_snapshot::ToolSnapshot;
 use crate::agents::AgentEvent;
@@ -246,11 +246,9 @@ impl ExtensionSource<Session, ExtensionConfig> for GooseExtensions {
             // whole prefix away for the one request that discovered it. The name is in
             // the prompt (see `prompt_parts`) and a call to a name the block does not
             // carry still dispatches, so the definition travels in the transcript and
-            // the head never moves. `called_without_discovery` is deliberately not
-            // consulted: the roster is the session's capability list and it does not
-            // shrink, or the head would drift for the opposite reason.
-            let none = HashSet::new();
-            tools.retain(|tool| !self.deferral.defers(tool, &none));
+            // the head never moves. The roster is the session's capability list and
+            // it does not shrink, or the head would drift for the opposite reason.
+            tools.retain(|tool| !self.deferral.defers(tool));
         }
         Ok(tools)
     }
@@ -271,10 +269,9 @@ impl ExtensionSource<Session, ExtensionConfig> for GooseExtensions {
         if !self.deferral.publishes_deferred_names() {
             return Ok(Vec::new());
         }
-        let none = HashSet::new();
         Ok(self
             .deferral
-            .deferred(lease, &none)
+            .deferred(lease)
             .await
             .into_iter()
             .map(|tool| tool.name.to_string())
@@ -283,12 +280,15 @@ impl ExtensionSource<Session, ExtensionConfig> for GooseExtensions {
 
     async fn prompt_parts(
         &self,
-        session: &Session,
+        _session: &Session,
         lease: &McpLease,
     ) -> Result<Vec<(String, String)>> {
-        let snapshot = self.snapshot(session).await?;
         #[cfg(feature = "code-mode")]
-        if snapshot.is_enabled(crate::agents::platform_extensions::code_execution::EXTENSION_NAME) {
+        if self
+            .snapshot(_session)
+            .await?
+            .is_enabled(crate::agents::platform_extensions::code_execution::EXTENSION_NAME)
+        {
             return Ok(Vec::new());
         }
         let mut extensions = lease.instructions().await;
@@ -297,20 +297,15 @@ impl ExtensionSource<Session, ExtensionConfig> for GooseExtensions {
         }
         // HashMap order shuffles across restarts and would bust the prompt cache.
         extensions.sort_by(|a, b| a.name.cmp(&b.name));
-        // A provider-native strategy shares the same withholding, but goose
-        // publishes nothing itself: the provider's search tool is how the model
-        // learns the names exist, so listing them here would duplicate it in the
-        // prompt and cost the tokens the strategy is meant to save.
         let publishes = self.deferral.publishes_deferred_names();
         let mut parts = extension_prompt_parts(&extensions, publishes);
         if publishes {
             // The roster is the head and therefore fixed for the life of the session:
             // every name in it stays in it. Soft-enabled means exactly this — the name
             // is callable as it stands, and only its argument schema is withheld.
-            let none = HashSet::new();
             let mut names: Vec<_> = self
                 .deferral
-                .deferred(lease, &none)
+                .deferred(lease)
                 .await
                 .into_iter()
                 .map(|tool| tool.name.to_string())
@@ -322,27 +317,6 @@ impl ExtensionSource<Session, ExtensionConfig> for GooseExtensions {
                  call one directly whenever you already know the arguments it takes, and call enable_tools with its \
                  exact name only when you need to see the arguments it takes. Loading a definition does not make a \
                  tool callable, and enable_tools does not execute one.",
-                names.join(", ")
-            )));
-        } else if self.deferral.applies(&snapshot) {
-            // The provider publishes only its search tool, so the model knows it
-            // can search but not what exists. goose decided what to withhold, so
-            // goose is the only party that can name it — and on a provider whose
-            // search tool description it cannot edit, the only party that can
-            // say it at all. Sorted for the same reason as the parts above.
-            let keep_loaded = called_without_discovery(session.conversation.as_ref());
-            let mut names = self
-                .deferral
-                .deferred(lease, &keep_loaded)
-                .await
-                .into_iter()
-                .map(|tool| tool.name.to_string())
-                .collect::<Vec<_>>();
-            names.sort();
-            parts.push(("tool_search".to_string(), format!(
-                "Tools whose definitions are not loaded: {}. They exist and are callable: find one with the tool \
-                 search tool before using it (its pattern is a case-insensitive regular expression matched against \
-                 tool names, descriptions and arguments).",
                 names.join(", ")
             )));
         }
@@ -386,35 +360,22 @@ impl ToolDeferral {
         }
     }
 
-    fn applies(&self, tools: &ToolSnapshot) -> bool {
-        #[cfg(feature = "code-mode")]
-        if tools.is_enabled(crate::agents::platform_extensions::code_execution::EXTENSION_NAME) {
-            return false;
-        }
-        let _ = tools;
+    fn publishes_deferred_names(&self) -> bool {
         self.strategy.defers_tools()
     }
 
-    /// Whether goose publishes the withheld names itself, with `enable_tools`
-    /// and the prompt part that lists them. A provider-native strategy does
-    /// not: its search tool is the way back to the schemas.
-    fn publishes_deferred_names(&self) -> bool {
-        self.strategy.defers_tools() && !self.strategy.is_provider_native()
-    }
-
-    fn defers(&self, tool: &Tool, keep_loaded: &HashSet<String>) -> bool {
+    fn defers(&self, tool: &Tool) -> bool {
         is_tool_visible_to_model(tool)
             && !self.always_load_tools.contains(tool.name.as_ref())
-            && !keep_loaded.contains(tool.name.as_ref())
             && !takes_no_arguments(tool)
     }
 
-    async fn deferred(&self, lease: &McpLease, keep_loaded: &HashSet<String>) -> Vec<Tool> {
+    async fn deferred(&self, lease: &McpLease) -> Vec<Tool> {
         lease
             .tools()
             .await
             .into_iter()
-            .filter(|tool| self.defers(tool, keep_loaded))
+            .filter(|tool| self.defers(tool))
             .collect()
     }
 }
@@ -804,7 +765,6 @@ mod tests {
     #[test]
     fn a_tool_with_no_arguments_is_never_deferred() {
         let deferral = ToolDeferral::new(ToolDeferralStrategy::Lookup, Vec::new());
-        let none = HashSet::new();
         let schema = |json: serde_json::Value| json.as_object().expect("an object").clone();
         let no_arguments = schema(serde_json::json!({"type": "object", "properties": {}}));
         let takes_one = schema(serde_json::json!({
@@ -813,8 +773,8 @@ mod tests {
             "required": ["query"]
         }));
         // nothing to withhold, and an undeclared zero-argument call is never emitted
-        assert!(!deferral.defers(&Tool::new("now", "The time.", no_arguments), &none));
-        assert!(deferral.defers(&Tool::new("search", "Find it.", takes_one), &none));
+        assert!(!deferral.defers(&Tool::new("now", "The time.", no_arguments)));
+        assert!(deferral.defers(&Tool::new("search", "Find it.", takes_one)));
     }
 
     #[test]
