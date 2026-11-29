@@ -84,6 +84,7 @@ impl InferenceRequestPreparer<Session> for ContextPreparer {
             additional_messages: vec![Message::user()
                 .with_text(format!("context {attempt}"))
                 .with_visibility(false, true)],
+            permitted_tools: None,
         })
     }
 }

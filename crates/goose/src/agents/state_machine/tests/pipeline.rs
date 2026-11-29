@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use anyhow::Result;
@@ -305,12 +305,6 @@ impl TestPipeline {
         self
     }
 
-    pub(super) fn with_anthropic_deferral(mut self) -> Self {
-        assert!(!self.services.initialized());
-        self.turn_settings.deferral = ToolDeferralStrategy::Anthropic;
-        self
-    }
-
     pub(super) fn with_max_turns(mut self, max_turns: u32) -> Self {
         self.max_turns = max_turns;
         self
@@ -350,19 +344,6 @@ impl TestPipeline {
             .unwrap()
             .iter()
             .map(ModelConfig::thinking_effort)
-            .collect()
-    }
-
-    pub(super) fn recorded_request_params(
-        &self,
-    ) -> Vec<Option<HashMap<String, serde_json::Value>>> {
-        self.recorded_model_configs
-            .as_ref()
-            .expect("model config recording was not enabled")
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|config| config.request_params.clone())
             .collect()
     }
 

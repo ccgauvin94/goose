@@ -10,7 +10,6 @@ pub use goose_acp_types::custom_requests::{
 };
 
 use crate::agents::extension_manager::get_tool_owner;
-use crate::agents::tool_deferral::{called_without_discovery, deferred_tool_names};
 use crate::agents::{PromptManager, SessionConfig, StateMachineServices};
 use crate::conversation::message::{Message, MessageContent};
 use crate::conversation::{
@@ -155,28 +154,7 @@ impl StateMachineServices {
         }
         let tools =
             crate::agents::reply_parts::prepare_inference_tools(input.tools, code_execution_active);
-        // A provider-native deferral strategy keeps every schema in the request
-        // so the provider's search tool can reach it — but the provider does
-        // not put the deferred ones in the context, so counting them here
-        // would overstate the request by exactly what deferral saves.
-        let (tools, withheld) = if model_config.toolshim {
-            (tools, Vec::new())
-        } else {
-            let settings = self.turn_settings(provider.as_ref(), &model_config);
-            let names: HashSet<String> =
-                if settings.deferral.is_provider_native() && !code_execution_active {
-                    let always_load: HashSet<String> =
-                        settings.always_load_tools.iter().cloned().collect();
-                    let keep_loaded = called_without_discovery(session.conversation.as_ref());
-                    deferred_tool_names(&lease, &always_load, &keep_loaded)
-                        .await
-                        .into_iter()
-                        .collect()
-                } else {
-                    HashSet::new()
-                };
-            split_withheld(tools, &names)
-        };
+        let (tools, withheld) = split_withheld(tools, &HashSet::new());
         let prompt = PromptManager::new().build_system_prompt_parts(
             &session,
             input.prompt_parts,

@@ -943,20 +943,6 @@ impl StateMachineServices {
         .await
     }
 
-    /// The knobs a turn runs with: the ones pinned on this process, or the
-    /// config as it stands now. Anything that has to predict a turn — the
-    /// context report, for one — resolves them here so it cannot disagree.
-    pub(crate) fn turn_settings(
-        &self,
-        provider: &dyn Provider,
-        model_config: &oi_kit_providers::model::ModelConfig,
-    ) -> TurnSettings {
-        match &self.turn_settings {
-            Some(settings) => settings.clone(),
-            None => TurnSettings::from_config(provider, model_config),
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn create_state_machine_with_lease(
         self: &Arc<Self>,

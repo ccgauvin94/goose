@@ -35,9 +35,19 @@ pub trait ExtensionSource<S: Sync, C: ExtensionSpec>: Send + Sync {
     }
 
     /// The lease tools offered to the model and accepted from it. Tools left
-    /// out here are neither advertised nor run.
+    /// out here are neither advertised nor run — unless `callable` names them.
     async fn tools(&self, _session: &S, lease: &ExtensionLease<C>) -> Result<Vec<Tool>> {
         Ok(lease.tools().await)
+    }
+
+    /// Tool names this source will run even though `tools` does not offer them,
+    /// because their schema was withheld for the prompt cache's sake rather than
+    /// their capability. A listing strategy names them in the prompt and hands the
+    /// schema over in the transcript, so a call to one is a call to a tool the model
+    /// was told about — refusing it here is what would make "defer the schema" mean
+    /// "defer the tool".
+    async fn callable(&self, _session: &S, _lease: &ExtensionLease<C>) -> Result<Vec<String>> {
+        Ok(Vec::new())
     }
 
     /// Whether a pending call may run. `messages` are the turn's messages.
@@ -95,9 +105,17 @@ impl<S: Sync, C: ExtensionSpec> ExtensionOperation<S, C> {
     }
 }
 
-fn owned_call(request: &ToolRequest, tools: &[Tool]) -> Option<CallToolRequestParams> {
+fn owned_call(
+    request: &ToolRequest,
+    tools: &[Tool],
+    callable: &[String],
+) -> Option<CallToolRequestParams> {
     let mut call = request.tool_call.as_ref().ok()?.clone();
-    if tools.iter().any(|tool| tool.name == call.name) {
+    if tools.iter().any(|tool| tool.name == call.name)
+        || callable
+            .iter()
+            .any(|name| name.as_str() == call.name.as_ref())
+    {
         return Some(call);
     }
     let owners: Vec<_> = tools.iter().map(get_tool_owner).collect();
@@ -178,9 +196,12 @@ where
             return not_applicable();
         };
         let tools = self.source.tools(session, &lease).await?;
+        let callable = self.source.callable(session, &lease).await?;
         let owned: Vec<_> = requests
             .into_iter()
-            .filter_map(|request| owned_call(&request, &tools).map(|call| (request, call)))
+            .filter_map(|request| {
+                owned_call(&request, &tools, &callable).map(|call| (request, call))
+            })
             .collect();
         if owned.is_empty() {
             return not_applicable();
