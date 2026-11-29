@@ -65,8 +65,26 @@ pub(crate) async fn deferred_tool_names(
         .filter(is_tool_visible_to_model)
         .filter(|tool| !always_load_tools.contains(tool.name.as_ref()))
         .filter(|tool| !keep_loaded.contains(tool.name.as_ref()))
+        .filter(|tool| !takes_no_arguments(tool))
         .map(|tool| tool.name.to_string())
         .collect()
+}
+
+/// A tool that takes no arguments has nothing to withhold: its schema is a name, a
+/// description and an empty `properties`, which costs almost nothing to declare.
+///
+/// Deferring it costs a turn every time, and on the engine served here it costs more
+/// than that — an undeclared zero-argument call is never emitted. Measured against
+/// ERNIE-5.5-Flash with the definition in the transcript: `properties: {}` re-requests
+/// the definition on every hop of a four-hop loop, whether the roster spells the name
+/// bare or as `name()`, and whether or not the result says "call it with {}". Give the
+/// same tool one optional property and the call is emitted immediately; declare it in
+/// the tool block and the call is emitted immediately. So: no properties, no deferral.
+fn takes_no_arguments(tool: &rmcp::model::Tool) -> bool {
+    tool.input_schema
+        .get("properties")
+        .and_then(|properties| properties.as_object())
+        .is_none_or(|properties| properties.is_empty())
 }
 
 /// The tools the conversation has called whose discovery is no longer in it.
