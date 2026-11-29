@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -121,8 +120,6 @@ pub(crate) fn build_state_machine(
         context_relevance,
     } = config;
     let manages_own_context = provider.manages_own_context();
-    // Deferral names the same tools in two places, so build the set once.
-    let always_load: HashSet<String> = always_load_tools.iter().cloned().collect();
 
     let post_tool_call_hook: Arc<dyn PostToolCallHook<Session>> = Arc::new(GoosePostToolHook::new(
         hook_manager.clone(),
@@ -209,8 +206,6 @@ pub(crate) fn build_state_machine(
         extension_lease,
         tool_inspection_manager,
         context_limit,
-        deferral,
-        always_load_tools: always_load,
     };
     let status_operation = Arc::new(StatusOperation::new(provider.clone(), model_config.clone()));
     let inference_provider = Arc::new(GooseInferenceProvider::new(provider));

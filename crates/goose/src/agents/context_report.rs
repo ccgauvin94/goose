@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -11,7 +11,6 @@ pub use goose_sdk_types::custom_requests::{
 
 use crate::agents::extension_manager::get_tool_owner;
 use crate::agents::state_machine::enrich_unclaimed_tool_errors;
-use crate::agents::tool_deferral::{called_without_discovery, deferred_tool_names};
 use crate::agents::{PromptManager, SessionConfig, StateMachineServices};
 use crate::conversation::message::{Message, MessageContent};
 use crate::conversation::{
@@ -160,28 +159,9 @@ impl StateMachineServices {
         }
         let tools =
             crate::agents::reply_parts::prepare_inference_tools(input.tools, code_execution_active);
-        // A provider-native deferral strategy keeps every schema in the request
-        // so the provider's search tool can reach it — but the provider does
-        // not put the deferred ones in the context, so counting them here
-        // would overstate the request by exactly what deferral saves.
-        let (tools, withheld) = if model_config.toolshim {
-            (tools, Vec::new())
-        } else {
-            let settings = self.turn_settings(provider.as_ref(), &model_config);
-            let names: HashSet<String> =
-                if settings.deferral.is_provider_native() && !code_execution_active {
-                    let always_load: HashSet<String> =
-                        settings.always_load_tools.iter().cloned().collect();
-                    let keep_loaded = called_without_discovery(session.conversation.as_ref());
-                    deferred_tool_names(&lease, &always_load, &keep_loaded)
-                        .await
-                        .into_iter()
-                        .collect()
-                } else {
-                    HashSet::new()
-                };
-            split_withheld(tools, &names)
-        };
+        // A withheld schema never reaches this point: the request does not carry
+        // it, so there is nothing to split out of the tool list.
+        let withheld: Vec<Tool> = Vec::new();
         let prompt = PromptManager::new().build_system_prompt_parts(
             &session,
             input.prompt_parts,
@@ -300,18 +280,6 @@ impl StateMachineServices {
             auto_compaction_pending,
         })
     }
-}
-
-/// The schemas a request carries but the provider does not put in the context,
-/// split from the ones it does. `withheld` is empty for every strategy that
-/// sends nothing extra, so the eager list is the whole list.
-fn split_withheld(tools: Vec<Tool>, withheld: &HashSet<String>) -> (Vec<Tool>, Vec<Tool>) {
-    if withheld.is_empty() {
-        return (tools, Vec::new());
-    }
-    tools
-        .into_iter()
-        .partition(|tool| !withheld.contains(tool.name.as_ref()))
 }
 
 /// The rows that sum to the request. Withheld schemas are not in the context,
@@ -885,41 +853,6 @@ Finish the regression test
             messages[2].content.as_slice(),
             [MessageContent::Text(text)] if text.text == "interrupted before a reply"
         ));
-    }
-
-    #[tokio::test]
-    async fn withheld_schemas_are_split_from_the_eager_ones() {
-        let token_counter = TokenCounter::new().await.unwrap();
-        let tools = vec![
-            test_tool("analyze", None),
-            test_tool("nextcloud__nc_share", Some("nextcloud")),
-            test_tool("github__get_commit", Some("github")),
-        ];
-        let withheld: HashSet<String> = ["nextcloud__nc_share", "github__get_commit"]
-            .into_iter()
-            .map(str::to_string)
-            .collect();
-        let whole = token_counter.count_tokens_for_tools(&tools) as u64;
-
-        let (eager, deferred) = split_withheld(tools, &withheld);
-
-        let names =
-            |tools: &[Tool]| -> Vec<String> { tools.iter().map(|t| t.name.to_string()).collect() };
-        assert_eq!(names(&eager), ["analyze"]);
-        assert_eq!(
-            names(&deferred),
-            ["nextcloud__nc_share", "github__get_commit"],
-            "request order is preserved on both sides"
-        );
-        let eager_tokens = token_counter.count_tokens_for_tools(&eager) as u64;
-        assert!(
-            eager_tokens * 2 < whole,
-            "the eager half must be far cheaper than the full set: {eager_tokens} of {whole}"
-        );
-        assert!(
-            split_withheld(eager.clone(), &HashSet::new()).1.is_empty(),
-            "no withheld names means nothing is withheld"
-        );
     }
 
     #[test]

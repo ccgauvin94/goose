@@ -25,9 +25,7 @@ use crate::agents::state_machine::{
     applied, messages_since_kickoff, not_applicable, yielded_with, ConversationEffect, Emitter,
     GooseEffect, Operation, OperationResult, SlashCommand,
 };
-use crate::agents::tool_deferral::{
-    called_without_discovery, deferred_tool_names, ToolDeferralStrategy,
-};
+use crate::agents::tool_deferral::{deferred_tool_names, ToolDeferralStrategy};
 use crate::agents::tool_execution::{
     tool_stream, ToolCallResult, ToolStreamItem, CHAT_MODE_TOOL_SKIPPED_RESPONSE,
 };
@@ -382,13 +380,6 @@ impl ToolExecutionOperation {
         }
         let _ = lease;
         self.deferral.defers_tools()
-    }
-
-    /// Whether goose publishes the withheld names itself, with `enable_tools`
-    /// and the prompt part that lists them. A provider-native strategy does
-    /// not: its search tool is the way back to the schemas.
-    fn publishes_deferred_names(&self, lease: &ExtensionLease) -> bool {
-        self.defers_tools(lease) && !self.deferral.is_provider_native()
     }
 
     async fn mcp_tools(&self, lease: &ExtensionLease) -> Vec<Tool> {
@@ -974,7 +965,7 @@ impl Operation<Session, GooseEffect> for ToolExecutionOperation {
     async fn inference_tools(&self, session: &Session) -> Result<Vec<Tool>> {
         let lease = self.lease(session).await?;
         let mut tools = lease.tools_excluding(crate::skills::EXTENSION_NAME).await;
-        if self.publishes_deferred_names(&lease) {
+        if self.defers_tools(&lease) {
             // The schema is withheld from the model, the tool is not: marking it keeps
             // it in the request for the advertised-tools note, argument coercion, dispatch
             // and approval, and `ops_llm` drops it from the schemas before the provider
@@ -985,7 +976,7 @@ impl Operation<Session, GooseEffect> for ToolExecutionOperation {
             // is promoted out of it when the model calls something, or the head would
             // drift for the opposite reason.
             let deferred: HashSet<_> =
-                deferred_tool_names(&lease, &self.always_load_tools, &HashSet::new())
+                deferred_tool_names(&lease, &self.always_load_tools)
                     .await
                     .into_iter()
                     .collect();
@@ -1045,12 +1036,11 @@ impl Operation<Session, GooseEffect> for ToolExecutionOperation {
             &extensions,
             self.defers_tools(&lease),
         ));
-        if self.publishes_deferred_names(&lease) {
+        if self.defers_tools(&lease) {
             // The roster is the head and therefore fixed for the life of the session:
             // every name in it stays in it. Soft enabled means exactly this — the name
             // is callable as it stands, and only its argument schema is withheld.
-            let mut names =
-                deferred_tool_names(&lease, &self.always_load_tools, &HashSet::new()).await;
+            let mut names = deferred_tool_names(&lease, &self.always_load_tools).await;
             names.sort();
             prompt_parts.push(("mcp_tools".to_string(), format!(
                 "Tools you can call, by name: {}. Every one of them is callable as it stands. They are missing from \
@@ -1058,20 +1048,6 @@ impl Operation<Session, GooseEffect> for ToolExecutionOperation {
                  call one directly whenever you already know the arguments it takes, and call enable_tools with its \
                  exact name only when you need to see the arguments it takes. Loading a definition does not make a \
                  tool callable, and enable_tools does not execute one.",
-                names.join(", ")
-            )));
-        } else if self.defers_tools(&lease) {
-            // The provider publishes only the search tool, so the model would be guessing at what exists. goose
-            // decided what to withhold, so goose is the only party that can say it — and on a provider whose
-            // search tool description it cannot edit (Anthropic's own), the only party that can say it at all.
-            let keep_loaded = called_without_discovery(session.conversation.as_ref());
-            let mut names =
-                deferred_tool_names(&lease, &self.always_load_tools, &keep_loaded).await;
-            names.sort();
-            prompt_parts.push(("tool_search".to_string(), format!(
-                "Tools whose definitions are not loaded: {}. They exist and are callable: find one with the tool \
-                 search tool before using it (its pattern is a case-insensitive regular expression matched against \
-                 tool names, descriptions and arguments).",
                 names.join(", ")
             )));
         }
@@ -1252,6 +1228,37 @@ impl Operation<Session, GooseEffect> for ToolExecutionOperation {
     }
 }
 
+/// The names closest to `name`, for a misspelling in the roster: a 300-name list on a
+/// slow model is worth one hop, not two. Case-insensitive, ranked by how much of the
+/// name is shared, and silent when nothing is plausibly close.
+fn nearest_names(tools: &[Tool], name: &str) -> Vec<String> {
+    let wanted = name.to_ascii_lowercase();
+    let mut scored: Vec<(usize, String)> = tools
+        .iter()
+        .filter_map(|tool| {
+            let candidate = tool.name.to_ascii_lowercase();
+            let shared = longest_common_prefix(&wanted, &candidate)
+                + longest_common_suffix(&wanted, &candidate);
+            (shared >= 4 || candidate.contains(&wanted) || wanted.contains(&candidate))
+                .then_some((shared, tool.name.to_string()))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().take(3).map(|(_, name)| name).collect()
+}
+
+fn longest_common_prefix(a: &str, b: &str) -> usize {
+    a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count()
+}
+
+fn longest_common_suffix(a: &str, b: &str) -> usize {
+    a.bytes()
+        .rev()
+        .zip(b.bytes().rev())
+        .take_while(|(x, y)| x == y)
+        .count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1333,35 +1340,4 @@ mod tests {
             Some(serde_json::json!({ "event_type": "app_updated" }))
         );
     }
-}
-
-/// The names closest to `name`, for a misspelling in the roster: a 300-name list on a
-/// slow model is worth one hop, not two. Case-insensitive, ranked by how much of the
-/// name is shared, and silent when nothing is plausibly close.
-fn nearest_names(tools: &[Tool], name: &str) -> Vec<String> {
-    let wanted = name.to_ascii_lowercase();
-    let mut scored: Vec<(usize, String)> = tools
-        .iter()
-        .filter_map(|tool| {
-            let candidate = tool.name.to_ascii_lowercase();
-            let shared = longest_common_prefix(&wanted, &candidate)
-                + longest_common_suffix(&wanted, &candidate);
-            (shared >= 4 || candidate.contains(&wanted) || wanted.contains(&candidate))
-                .then_some((shared, tool.name.to_string()))
-        })
-        .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    scored.into_iter().take(3).map(|(_, name)| name).collect()
-}
-
-fn longest_common_prefix(a: &str, b: &str) -> usize {
-    a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count()
-}
-
-fn longest_common_suffix(a: &str, b: &str) -> usize {
-    a.bytes()
-        .rev()
-        .zip(b.bytes().rev())
-        .take_while(|(x, y)| x == y)
-        .count()
 }
