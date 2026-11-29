@@ -11,6 +11,7 @@ use goose_providers::conversation::message::Message;
 use goose_providers::conversation::token_usage::ProviderUsage;
 use goose_providers::errors::ProviderError;
 use goose_providers::model::ModelConfig;
+use rmcp::model::Tool;
 
 use crate::agents::extension_manager::{get_tool_owner, recover_mangled_tool_name};
 use crate::agents::state_machine::GooseEffect;
@@ -153,15 +154,23 @@ impl Provider for GooseInferenceProvider {
         tools: &[rmcp::model::Tool],
     ) -> Result<MessageStream, ProviderError> {
         let messages = enrich_unclaimed_tool_errors(messages, tools);
+        // A withheld schema is dropped here and nowhere earlier: the name still travels
+        // in the advertised-tools note, so coercion, dispatch and approval all treat it
+        // as a tool the model was offered, while the provider's schemas do not carry it.
+        let (offered, withheld): (Vec<Tool>, Vec<Tool>) = tools
+            .iter()
+            .cloned()
+            .partition(|tool| !super::ops_toolcalling::is_soft_enabled(tool));
         let (tools, toolshim_tools, system_prompt) =
             crate::agents::reply_parts::prepare_tools_for_provider(
-                tools.to_vec(),
+                offered,
                 system.to_string(),
                 model_config,
             );
         let advertised_tools = tools
             .iter()
             .chain(toolshim_tools.iter())
+            .chain(withheld.iter())
             .cloned()
             .collect::<Vec<_>>();
         let mut advertised_tool_names = advertised_tools

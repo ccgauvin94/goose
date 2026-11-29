@@ -9,7 +9,8 @@ use futures::{FutureExt, StreamExt};
 use goose_agent::post_tool_call_hook::PostToolCallHook;
 use goose_agent::tool_call_state::request_executable;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, ContentBlock, ErrorData, Role, Tool, ToolAnnotations,
+    CallToolRequestParams, CallToolResult, ContentBlock, ErrorData, MetaObject, Role, Tool,
+    ToolAnnotations,
 };
 
 use crate::agents::extension::ExtensionInfo;
@@ -60,15 +61,38 @@ fn enable_tools_tool() -> Result<Tool> {
     )?)?;
     Ok(Tool::new(
         ENABLE_TOOLS,
-        "Enable MCP tools listed in the system instructions. Call them in your next response.",
+        "Load the argument schema of a tool named in the system instructions. It returns the definition and does not run the tool; the tool was already callable without this call, so only ask when you need to know its arguments.",
         schema,
     )
     .annotate(ToolAnnotations::new().read_only(true)))
 }
 
-fn enabled_tools(conversation: &Conversation) -> HashSet<String> {
+/// The meta key marking a tool whose schema this request withholds. The tool still
+/// appears in the request's tool list for everything goose does with it — the
+/// advertised-tools note, argument coercion, dispatch, approval — and the provider
+/// boundary is where it is dropped from the schemas actually sent.
+const SOFT_ENABLED_META_KEY: &str = "goose_soft_enabled";
+
+fn mark_soft_enabled(tool: &mut Tool) {
+    let mut meta = tool.meta.as_ref().map(|meta| meta.0.clone()).unwrap_or_default();
+    meta.insert(SOFT_ENABLED_META_KEY.to_string(), true.into());
+    tool.meta = Some(MetaObject(meta));
+}
+
+pub(super) fn is_soft_enabled(tool: &Tool) -> bool {
+    tool.meta
+        .as_ref()
+        .and_then(|meta| meta.0.get(SOFT_ENABLED_META_KEY))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// The tools whose definitions an earlier `enable_tools` in this conversation already
+/// returned. Asking for one a second time says so rather than restating the schema: the
+/// definition is already in the transcript, and repeating it spends the context twice.
+fn described_tools(conversation: &Conversation) -> HashSet<String> {
     let mut requests = HashSet::new();
-    let mut enabled = HashSet::new();
+    let mut described = HashSet::new();
     for content in conversation
         .messages()
         .iter()
@@ -90,23 +114,30 @@ fn enabled_tools(conversation: &Conversation) -> HashSet<String> {
                 if result.is_error == Some(true) {
                     continue;
                 }
-                let Some(names) = result
-                    .structured_content
-                    .as_ref()
-                    .and_then(|value| value["enabled"].as_array())
-                else {
+                let Some(value) = result.structured_content.as_ref() else {
                     continue;
                 };
-                enabled.extend(
-                    names
-                        .iter()
-                        .filter_map(|name| name.as_str().map(str::to_string)),
-                );
+                // `tools` is the shape a definition comes back in; `enabled` is the
+                // name-only shape older transcripts carry, and it described them too.
+                if let Some(tools) = value["tools"].as_array() {
+                    described.extend(
+                        tools
+                            .iter()
+                            .filter_map(|tool| tool["name"].as_str().map(str::to_string)),
+                    );
+                }
+                if let Some(names) = value["enabled"].as_array() {
+                    described.extend(
+                        names
+                            .iter()
+                            .filter_map(|name| name.as_str().map(str::to_string)),
+                    );
+                }
             }
             _ => {}
         }
     }
-    enabled
+    described
 }
 
 #[derive(Clone, Copy)]
@@ -373,6 +404,7 @@ impl ToolExecutionOperation {
         &self,
         lease: &ExtensionLease,
         call: &CallToolRequestParams,
+        described: &HashSet<String>,
     ) -> CallToolResult {
         let params = serde_json::from_value::<EnableToolsParams>(serde_json::Value::Object(
             call.arguments.clone().unwrap_or_default(),
@@ -389,12 +421,40 @@ impl ToolExecutionOperation {
             .iter()
             .find(|name| !tools.iter().any(|tool| tool.name == name.as_str()))
         {
-            return CallToolResult::error(vec![ContentBlock::text(format!(
-                "Unknown MCP tool: {name}"
-            ))]);
+            let close = nearest_names(&tools, name);
+            return CallToolResult::error(vec![ContentBlock::text(if close.is_empty() {
+                format!("Unknown MCP tool: {name}")
+            } else {
+                format!("Unknown MCP tool: {name}. The closest names are: {}.", close.join(", "))
+            })]);
         }
-        CallToolResult::structured(serde_json::json!({"enabled": params.tool_names}))
+        // The definition is the answer, and it lands in the transcript as an ordinary
+        // tool result: an append at the tail, which costs the prefix nothing. It is not
+        // what makes the tool callable — the name was callable when the roster listed it
+        // — so nothing here touches the schemas the next request withholds.
+        let mut entries = Vec::with_capacity(params.tool_names.len());
+        for name in &params.tool_names {
+            if described.contains(name) {
+                entries.push(serde_json::json!({"name": name, "already_returned": true}));
+                continue;
+            }
+            let tool = tools
+                .iter()
+                .find(|tool| tool.name == name.as_str())
+                .expect("every requested name was found above");
+            entries.push(serde_json::json!({
+                "name": name,
+                "description": tool.description.as_deref().unwrap_or_default(),
+                "input_schema": serde_json::Value::Object(tool.input_schema.as_ref().clone()),
+            }));
+        }
+        CallToolResult::structured(serde_json::json!({
+            "tools": entries,
+            "note": "Call these by name exactly as written. They are callable whether or not they appear in your \
+                     tool list; that list only carries the schemas of tools that were loaded up front.",
+        }))
     }
+
 
     fn take_batch(&self) -> (Vec<Message>, Option<Message>) {
         self.batch.lock().unwrap().take()
@@ -448,7 +508,12 @@ impl ToolExecutionOperation {
             .await;
 
             let result = if self.defers_tools(&lease) && tool_call.name == ENABLE_TOOLS {
-                ToolCallResult::from(Ok(self.enable_tools(&lease, &tool_call).await))
+                let described = session
+                    .conversation
+                    .as_ref()
+                    .map(described_tools)
+                    .unwrap_or_default();
+                ToolCallResult::from(Ok(self.enable_tools(&lease, &tool_call, &described).await))
             } else {
                 let result = lease
                     .call(
@@ -909,21 +974,26 @@ impl Operation<Session, GooseEffect> for ToolExecutionOperation {
     async fn inference_tools(&self, session: &Session) -> Result<Vec<Tool>> {
         let lease = self.lease(session).await?;
         let mut tools = lease.tools_excluding(crate::skills::EXTENSION_NAME).await;
-        if self.defers_tools(&lease) && !self.deferral.is_provider_native() {
-            let keep_loaded = called_without_discovery(session.conversation.as_ref());
+        if self.publishes_deferred_names(&lease) {
+            // The schema is withheld from the model, the tool is not: marking it keeps
+            // it in the request for the advertised-tools note, argument coercion, dispatch
+            // and approval, and `ops_llm` drops it from the schemas before the provider
+            // sees them. Promoting it into the block instead — which is what un-deferring
+            // on `enabled_tools` did — rewrote the prompt's head at every discovery and
+            // cost the whole prefix cache.
+            // The roster is the session's capability list and it does not shrink: nothing
+            // is promoted out of it when the model calls something, or the head would
+            // drift for the opposite reason.
             let deferred: HashSet<_> =
-                deferred_tool_names(&lease, &self.always_load_tools, &keep_loaded)
+                deferred_tool_names(&lease, &self.always_load_tools, &HashSet::new())
                     .await
                     .into_iter()
                     .collect();
-            let enabled = session
-                .conversation
-                .as_ref()
-                .map(enabled_tools)
-                .unwrap_or_default();
-            tools.retain(|tool| {
-                !deferred.contains(tool.name.as_ref()) || enabled.contains(tool.name.as_ref())
-            });
+            for tool in tools.iter_mut() {
+                if deferred.contains(tool.name.as_ref()) {
+                    mark_soft_enabled(tool);
+                }
+            }
             tools.push(enable_tools_tool()?);
         }
         Ok(tools)
@@ -976,13 +1046,18 @@ impl Operation<Session, GooseEffect> for ToolExecutionOperation {
             self.defers_tools(&lease),
         ));
         if self.publishes_deferred_names(&lease) {
-            let keep_loaded = called_without_discovery(session.conversation.as_ref());
+            // The roster is the head and therefore fixed for the life of the session:
+            // every name in it stays in it. Soft enabled means exactly this — the name
+            // is callable as it stands, and only its argument schema is withheld.
             let mut names =
-                deferred_tool_names(&lease, &self.always_load_tools, &keep_loaded).await;
+                deferred_tool_names(&lease, &self.always_load_tools, &HashSet::new()).await;
             names.sort();
             prompt_parts.push(("mcp_tools".to_string(), format!(
-                "MCP tools available to enable: {}. Call enable_tools with exact tool_names before using them. \
-                 Their schemas become available on your next response. Enabling does not execute a tool.",
+                "Tools you can call, by name: {}. Every one of them is callable as it stands. They are missing from \
+                 your tool list because their argument schemas are withheld, not because they are unavailable — so \
+                 call one directly whenever you already know the arguments it takes, and call enable_tools with its \
+                 exact name only when you need to see the arguments it takes. Loading a definition does not make a \
+                 tool callable, and enable_tools does not execute one.",
                 names.join(", ")
             )));
         } else if self.defers_tools(&lease) {
@@ -1258,4 +1333,35 @@ mod tests {
             Some(serde_json::json!({ "event_type": "app_updated" }))
         );
     }
+}
+
+/// The names closest to `name`, for a misspelling in the roster: a 300-name list on a
+/// slow model is worth one hop, not two. Case-insensitive, ranked by how much of the
+/// name is shared, and silent when nothing is plausibly close.
+fn nearest_names(tools: &[Tool], name: &str) -> Vec<String> {
+    let wanted = name.to_ascii_lowercase();
+    let mut scored: Vec<(usize, String)> = tools
+        .iter()
+        .filter_map(|tool| {
+            let candidate = tool.name.to_ascii_lowercase();
+            let shared = longest_common_prefix(&wanted, &candidate)
+                + longest_common_suffix(&wanted, &candidate);
+            (shared >= 4 || candidate.contains(&wanted) || wanted.contains(&candidate))
+                .then_some((shared, tool.name.to_string()))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().take(3).map(|(_, name)| name).collect()
+}
+
+fn longest_common_prefix(a: &str, b: &str) -> usize {
+    a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count()
+}
+
+fn longest_common_suffix(a: &str, b: &str) -> usize {
+    a.bytes()
+        .rev()
+        .zip(b.bytes().rev())
+        .take_while(|(x, y)| x == y)
+        .count()
 }

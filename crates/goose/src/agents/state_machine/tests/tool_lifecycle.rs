@@ -250,33 +250,53 @@ async fn deferred_tools_follow_the_conversation_lifecycle() -> Result<()> {
     api.on("add one")
         .call("enable_tools", json!({"tool_names": [ADD]}))
         .times(1);
-    api.on(r#""enabled":["calculator__add"]"#)
-        .call(ADD, value(1));
+    // The definition comes back in the transcript; the call that follows is to a name
+    // the request's schemas never carried, and that is the whole point: loading a
+    // definition must not move the prompt's head, so the tool is callable without
+    // being promoted into the schemas sent to the provider.
+    api.on(r#""input_schema""#)
+        .unadvertised_call(ADD, value(1))
+        .times(1);
     api.on("result: 1").reply("one");
     let result = pipeline.run(["add one"]).await?;
     assert!(!api.calls()[0].advertises_tool(ADD));
     assert!(api.calls()[0].system_contains(ADD));
+    assert!(api.calls()[0].system_contains("Tools you can call, by name"));
     result.assert_message(-1, Agent, "one");
+    // The next request asked for nothing new: the definition is in the transcript and the
+    // schemas are unchanged, so what the provider sees is byte-identical to the first call.
+    assert!(!api.calls().last().unwrap().advertises_tool(ADD));
 
     let pipeline = pipeline.reconstruct().await?;
     api.on("Please summarize the conversation history")
         .reply("summary");
     pipeline.run(["/compact"]).await?;
-    api.on("add two").call(ADD, value(2));
-    api.on("result: 3").reply("three");
+    // Compaction rewrites history, but the roster is the head and it does not shrink, so
+    // the tool that was loaded before compaction is still callable after it.
+    api.on("add two")
+        .unadvertised_call(ADD, value(2))
+        .times(1);
+    api.on("result:").reply("three");
     pipeline
         .run(["add two"])
         .await?
         .assert_message(-1, Agent, "three");
-    assert!(!api.calls().last().unwrap().input_contains(r#""enabled""#));
+    assert!(!api.calls().last().unwrap().advertises_tool(ADD));
 
+    let before = pipeline.calculator_total();
     pipeline.run(["/clear"]).await?;
-    api.on("add again").unadvertised_call(ADD, value(1));
-    api.on("not available").reply("enable it again");
+    // Clearing the transcript drops every loaded definition; the call still runs.
+    // Callability lives in the roster, not in the conversation, so nothing has to be
+    // loaded again before the tool can be used.
+    api.on("add again")
+        .unadvertised_call(ADD, value(1))
+        .times(1);
+    api.on("result:").reply("cleared and still callable");
     pipeline
         .run(["add again"])
         .await?
-        .assert_message(-2, ToolResponse, "not available");
+        .assert_message(-1, Agent, "cleared and still callable");
+    assert_eq!(pipeline.calculator_total(), before + 1);
     Ok(())
 }
 
