@@ -91,11 +91,31 @@ impl InferenceRequestPreparer<Session> for GooseInferenceRequestPreparer<'_> {
             tools,
             additional_messages,
             deferred_tools: self.deferred_tools(conversation).await,
+            permitted_tools: self.permitted_tools().await,
         })
     }
 }
 
 impl GooseInferenceRequestPreparer<'_> {
+    /// The names this request withholds but the model may still call. `lookup` names
+    /// them in the prompt and hands their schemas over in the transcript, so the guard
+    /// that answers a call to something unadvertised has to know they are callable —
+    /// otherwise a tool the model was just told about comes back "not available in this
+    /// request". A provider-native strategy declares them in the block, where the guard
+    /// already finds them, so it has nothing to add.
+    async fn permitted_tools(&self) -> Option<Vec<String>> {
+        if !(self.deferral.defers_tools() && !self.deferral.is_provider_native()) {
+            return None;
+        }
+        let snapshot = self
+            .tool_snapshot
+            .lock()
+            .expect("tool snapshot unavailable")
+            .clone()?;
+        // The roster is fixed for the session, so nothing is promoted out of it.
+        let names = deferred_tool_names(&snapshot, &self.always_load_tools, &HashSet::new()).await;
+        (!names.is_empty()).then_some(names)
+    }
     /// The schemas the provider, rather than goose, will let the model discover.
     /// Only a provider-native strategy defers anything: `lookup` withholds the
     /// schemas from the request by dropping them from the tool list.
