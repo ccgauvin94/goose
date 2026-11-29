@@ -33,6 +33,11 @@ pub struct PreparedInferenceRequest {
     /// Tool names whose schemas the provider, not goose, should let the model
     /// discover. `None` leaves the request exactly as configured.
     pub deferred_tools: Option<Vec<String>>,
+    /// Tool names the model may call even though this request does not advertise
+    /// them — a schema withheld for the cache's sake, not a capability withheld.
+    /// A call to one is answered normally; anything else unadvertised still gets
+    /// the "was not available in this request" reply, so this is the allowlist.
+    pub permitted_tools: Option<Vec<String>>,
 }
 
 /// Anthropic's request `type` for its regex tool-search tool. Declaring it is
@@ -93,6 +98,7 @@ impl<S: MaybeSync> InferenceRequestPreparer<S> for IdentityInferenceRequestPrepa
             tools: input.tools,
             additional_messages: Vec::new(),
             deferred_tools: None,
+            permitted_tools: None,
         })
     }
 }
@@ -255,6 +261,7 @@ pub fn record_chat_usage(span: &tracing::Span, usage: &ProviderUsage) {
 fn unadvertised_tool_responses(
     reply: &Conversation,
     tools: &[rmcp::model::Tool],
+    permitted: Option<&[String]>,
 ) -> Option<Message> {
     let mut available_tools = tools
         .iter()
@@ -263,6 +270,7 @@ fn unadvertised_tool_responses(
     available_tools.sort_unstable();
     available_tools.dedup();
     let available_tools = available_tools.join(", ");
+    let permitted = permitted.unwrap_or_default();
     let mut tool_responses = Message::user();
     for request in reply
         .iter()
@@ -274,7 +282,10 @@ fn unadvertised_tool_responses(
         let Ok(tool_call) = &request.tool_call else {
             continue;
         };
-        if !tools.iter().any(|tool| tool.name == tool_call.name) {
+        // Withheld from this request, but named in the prompt and therefore callable:
+        // the definition is in the transcript, and only the schema was held back.
+        let is_permitted = permitted.iter().any(|name| name.as_str() == tool_call.name.as_ref());
+        if !is_permitted && !tools.iter().any(|tool| tool.name == tool_call.name) {
             add_error_response(
                 &mut tool_responses,
                 request,
@@ -450,8 +461,13 @@ impl<'a, S: MaybeSync, E: InferenceEffect> InferenceRunner<'a, S, E> {
         emit.message(message);
     }
 
-    fn answer_unadvertised_tool_calls(&self, tools: &[rmcp::model::Tool], emit: &Emitter) {
-        let unadvertised = unadvertised_tool_responses(&self.output().accumulator, tools);
+    fn answer_unadvertised_tool_calls(
+        &self,
+        tools: &[rmcp::model::Tool],
+        permitted: Option<&[String]>,
+        emit: &Emitter,
+    ) {
+        let unadvertised = unadvertised_tool_responses(&self.output().accumulator, tools, permitted);
         if let Some(tool_responses) = unadvertised {
             self.emit_message(tool_responses, emit);
         }
@@ -461,12 +477,13 @@ impl<'a, S: MaybeSync, E: InferenceEffect> InferenceRunner<'a, S, E> {
         &self,
         err: &ProviderError,
         tools: &[rmcp::model::Tool],
+        permitted: Option<&[String]>,
         operation_logs: &mut Vec<String>,
         hide_response: bool,
         emit: &Emitter,
     ) -> Result<OperationResult<E>> {
         if !hide_response {
-            self.answer_unadvertised_tool_calls(tools, emit);
+            self.answer_unadvertised_tool_calls(tools, permitted, emit);
         }
         tracing::Span::current().record("error.type", err.telemetry_type());
         tracing::error!("LLM provider error: {err}");
@@ -551,6 +568,7 @@ impl<S: MachineSession, E: InferenceEffect> Inference<S, E> for InferenceRunner<
                 tools,
                 additional_messages,
                 deferred_tools,
+                permitted_tools,
             } = self
                 .request_preparer
                 .prepare(session, conversation, input)
@@ -599,6 +617,7 @@ impl<S: MachineSession, E: InferenceEffect> Inference<S, E> for InferenceRunner<
                     return self.error_outcome(
                         &err,
                         &tools,
+                        permitted_tools.as_deref(),
                         &mut operation_logs,
                         hide_response,
                         emit,
@@ -629,6 +648,7 @@ impl<S: MachineSession, E: InferenceEffect> Inference<S, E> for InferenceRunner<
                         return self.error_outcome(
                             &err,
                             &tools,
+                            permitted_tools.as_deref(),
                             &mut operation_logs,
                             hide_response,
                             emit,
@@ -673,7 +693,7 @@ impl<S: MachineSession, E: InferenceEffect> Inference<S, E> for InferenceRunner<
                 self.output().accumulator = Conversation::new_unvalidated([message]);
             }
             if !hide_response {
-                self.answer_unadvertised_tool_calls(&tools, emit);
+                self.answer_unadvertised_tool_calls(&tools, permitted_tools.as_deref(), emit);
             }
             applied(self.take_output())
         }
