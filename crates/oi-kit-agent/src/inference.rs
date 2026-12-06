@@ -284,7 +284,9 @@ fn unadvertised_tool_responses(
         };
         // Withheld from this request, but named in the prompt and therefore callable:
         // the definition is in the transcript, and only the schema was held back.
-        let is_permitted = permitted.iter().any(|name| name.as_str() == tool_call.name.as_ref());
+        let is_permitted = permitted
+            .iter()
+            .any(|name| name.as_str() == tool_call.name.as_ref());
         if !is_permitted && !tools.iter().any(|tool| tool.name == tool_call.name) {
             add_error_response(
                 &mut tool_responses,
@@ -467,7 +469,8 @@ impl<'a, S: MaybeSync, E: InferenceEffect> InferenceRunner<'a, S, E> {
         permitted: Option<&[String]>,
         emit: &Emitter,
     ) {
-        let unadvertised = unadvertised_tool_responses(&self.output().accumulator, tools, permitted);
+        let unadvertised =
+            unadvertised_tool_responses(&self.output().accumulator, tools, permitted);
         if let Some(tool_responses) = unadvertised {
             self.emit_message(tool_responses, emit);
         }

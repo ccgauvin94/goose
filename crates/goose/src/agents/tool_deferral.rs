@@ -6,8 +6,8 @@
 
 use std::collections::HashSet;
 
-use crate::agents::tool_snapshot::ToolSnapshot;
 use crate::agents::reply_parts::is_tool_visible_to_model;
+use crate::agents::tool_snapshot::ToolSnapshot;
 use crate::conversation::message::MessageContent;
 use crate::conversation::Conversation;
 

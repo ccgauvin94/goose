@@ -15,13 +15,11 @@ use crate::agents::extension::{ExtensionConfig, ExtensionInfo};
 use crate::agents::extension_manager::McpLease;
 use crate::agents::extension_runtime::{ExtensionSource, ToolCallBatch};
 use crate::agents::reply_parts::is_tool_visible_to_model;
-use crate::agents::tool_deferral::{
-    called_without_discovery, ToolDeferralStrategy,
-};
 use crate::agents::state_machine::{
     applied, messages_since_kickoff, not_applicable, Emitter, GooseEffect, Operation,
     OperationResult,
 };
+use crate::agents::tool_deferral::{called_without_discovery, ToolDeferralStrategy};
 use crate::agents::tool_execution::ToolCallResult;
 use crate::agents::tool_snapshot::ToolSnapshot;
 use crate::agents::AgentEvent;
@@ -482,7 +480,10 @@ impl ToolDeferralOperation {
             return CallToolResult::error(vec![ContentBlock::text(if close.is_empty() {
                 format!("Unknown MCP tool: {name}")
             } else {
-                format!("Unknown MCP tool: {name}. The closest names are: {}.", close.join(", "))
+                format!(
+                    "Unknown MCP tool: {name}. The closest names are: {}.",
+                    close.join(", ")
+                )
             })]);
         }
         // The definition is the answer, and it lands in the transcript as an ordinary

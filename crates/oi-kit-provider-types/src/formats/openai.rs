@@ -1855,8 +1855,7 @@ pub fn create_request_for_model_with_options(
                 // low/medium/high set. Without this, "Off" maps to "low" and "Max" to "high", so
                 // a local engine that accepts none/low/medium/high/xhigh can never be dialled
                 // outside those three - and can never actually be turned off.
-                if model_config.reasoning == Some(true) && !is_openai_responses_model(&model_name)
-                {
+                if model_config.reasoning == Some(true) && !is_openai_responses_model(&model_name) {
                     Some(declared_effort_level(effort))
                 } else {
                     openai_reasoning_effort_for_thinking(&model_name, effort)

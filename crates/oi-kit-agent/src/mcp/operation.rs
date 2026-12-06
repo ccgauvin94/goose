@@ -112,7 +112,9 @@ fn owned_call(
 ) -> Option<CallToolRequestParams> {
     let mut call = request.tool_call.as_ref().ok()?.clone();
     if tools.iter().any(|tool| tool.name == call.name)
-        || callable.iter().any(|name| name.as_str() == call.name.as_ref())
+        || callable
+            .iter()
+            .any(|name| name.as_str() == call.name.as_ref())
     {
         return Some(call);
     }
