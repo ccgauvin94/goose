@@ -120,6 +120,15 @@ pub fn apply_reasoning_config(payload: &mut Value, model_config: &ModelConfig) -
                 return false;
             }
             return match clamped_effort {
+                // `none` is not an OpenRouter effort: the wire expresses "no reasoning" as
+                // `enabled: false`. A declared-reasoning model carries `none` in
+                // `reasoning_effort` (see `declared_effort_level`), so treat it as the disable
+                // request it means - otherwise it would be sent as a clamp and the
+                // mandatory-reasoning downgrade below would never fire.
+                Some(clamped) if clamped == "none" => {
+                    obj.insert("reasoning".to_string(), json!({ "enabled": false }));
+                    true
+                }
                 Some(clamped) => {
                     obj.insert("reasoning".to_string(), json!({ "effort": clamped }));
                     false
@@ -312,6 +321,30 @@ mod tests {
 
         assert!(!sent_disable);
         assert_eq!(payload["reasoning"], json!({ "effort": "low" }));
+        assert!(payload.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn test_apply_reasoning_config_treats_none_effort_as_disable() {
+        // A provider-declared reasoning model carries `none` in `reasoning_effort`
+        // (`declared_effort_level` maps Off to `none`). OpenRouter has no `none` effort, so it
+        // must become the disable request - otherwise the mandatory-reasoning downgrade in
+        // `stream` never fires.
+        let mut payload = json!({
+            "model": "google/gemini-3.5-flash",
+            "messages": [],
+            "reasoning_effort": "none"
+        });
+        let mut model_config = ModelConfig::new("google/gemini-3.5-flash");
+        let mut params = HashMap::new();
+        params.insert("thinking_effort".to_string(), json!("off"));
+        model_config.request_params = Some(params);
+        model_config.reasoning = Some(true);
+
+        let sent_disable = apply_reasoning_config(&mut payload, &model_config);
+
+        assert!(sent_disable);
+        assert_eq!(payload["reasoning"], json!({ "enabled": false }));
         assert!(payload.get("reasoning_effort").is_none());
     }
 
