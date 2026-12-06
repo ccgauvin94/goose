@@ -367,6 +367,7 @@ impl MessageContentBlock {
             | MessageContentBlock::ToolRequest(_) => true,
             MessageContentBlock::Thinking(_)
             | MessageContentBlock::RedactedThinking(_)
+            | MessageContentBlock::ProviderNative(_)
             | MessageContentBlock::ToolResponse(_)
             | MessageContentBlock::ToolConfirmationRequest(_)
             | MessageContentBlock::ActionRequired(_)
