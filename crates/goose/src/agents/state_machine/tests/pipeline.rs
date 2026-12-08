@@ -311,6 +311,12 @@ impl TestPipeline {
         self
     }
 
+    pub(super) fn with_index_tools(mut self) -> Self {
+        assert!(!self.services.initialized());
+        self.turn_settings.deferral = ToolDeferralStrategy::Index;
+        self
+    }
+
     pub(super) fn with_max_turns(mut self, max_turns: u32) -> Self {
         self.max_turns = max_turns;
         self
