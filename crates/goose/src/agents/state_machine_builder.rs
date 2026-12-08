@@ -24,9 +24,9 @@ use crate::agents::state_machine::{
     GooseSkillSource, GooseToolApproval, InferenceRunner, McpPromptOperation, Operation,
     PlatformExtensionOperation, ProjectOperation, RecipeOperation, RetryOperation, SkillOperation,
     SlashCommandOperation, StateMachine, StatusOperation, Step, StopHookOperation,
-    SubagentOperation, SubdirectoryHintOperation, ThinkingRecoveryOperation, ToolApprovalOperation,
-    ToolDeferral, ToolDeferralOperation, ToolPairCompactionOperation, UnavailableDecisions,
-    UnhandledToolCallsOperation, NO_SKILLS_HELP,
+    StubDefinitionOperation, SubagentOperation, SubdirectoryHintOperation,
+    ThinkingRecoveryOperation, ToolApprovalOperation, ToolDeferral, ToolDeferralOperation,
+    ToolPairCompactionOperation, UnavailableDecisions, UnhandledToolCallsOperation, NO_SKILLS_HELP,
 };
 use crate::agents::subagent_handler::ForegroundSubagentRunner;
 use crate::agents::tool_deferral::ToolDeferralStrategy;
@@ -174,6 +174,10 @@ pub(crate) fn build_state_machine(
         ));
     }
     operations.extend([
+        Arc::new(StubDefinitionOperation::new(
+            Arc::clone(&tool_snapshot),
+            Arc::clone(&tool_deferral),
+        )) as Arc<dyn Operation<_, _>>,
         Arc::new(
             FinalOutputOperation::new(
                 Arc::new(GooseFinalOutputSchemaSource),

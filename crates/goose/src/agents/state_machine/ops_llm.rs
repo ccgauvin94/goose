@@ -75,8 +75,18 @@ fn prepare_tool_requests(message: &mut Message, advertised_tools: &[rmcp::model:
             continue;
         };
         let schema = serde_json::Value::Object(tool.input_schema.as_ref().clone());
-        tool_call.arguments =
-            crate::agents::reply_parts::coerce_tool_arguments(tool_call.arguments.clone(), &schema);
+        if crate::agents::tool_deferral::is_stub(tool) {
+            // A stand-in's schema is not the tool's: coerce nothing against it, and take
+            // the real arguments out of the string the engine was able to generate. A
+            // call that ignored the envelope keeps its arguments as they came.
+            tool_call.arguments =
+                crate::agents::tool_deferral::unwrapped_arguments(tool_call.arguments.take());
+        } else {
+            tool_call.arguments = crate::agents::reply_parts::coerce_tool_arguments(
+                tool_call.arguments.clone(),
+                &schema,
+            );
+        }
 
         let Some(meta) = &tool.meta else {
             continue;

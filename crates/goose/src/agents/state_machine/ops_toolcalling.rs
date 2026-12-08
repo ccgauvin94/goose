@@ -19,7 +19,7 @@ use crate::agents::state_machine::{
     applied, messages_since_kickoff, not_applicable, Emitter, GooseEffect, Operation,
     OperationResult,
 };
-use crate::agents::tool_deferral::ToolDeferralStrategy;
+use crate::agents::tool_deferral::{stub, ToolDeferralStrategy, SCHEMA_LOADED_FOR};
 use crate::agents::tool_execution::ToolCallResult;
 use crate::agents::tool_snapshot::ToolSnapshot;
 use crate::agents::AgentEvent;
@@ -103,6 +103,26 @@ fn described_tools(conversation: &Conversation) -> HashSet<String> {
                 }
             }
             _ => {}
+        }
+    }
+    // A call to a stand-in answers with the definition and names the tool it described;
+    // that load counts exactly like an `enable_tools` one.
+    for content in conversation
+        .messages()
+        .iter()
+        .flat_map(|message| &message.content)
+    {
+        let MessageContent::ToolResponse(response) = content else {
+            continue;
+        };
+        let Ok(result) = &response.tool_result else {
+            continue;
+        };
+        let Some(value) = result.structured_content.as_ref() else {
+            continue;
+        };
+        if let Some(name) = value[SCHEMA_LOADED_FOR].as_str() {
+            described.insert(name.to_string());
         }
     }
     described
@@ -248,7 +268,26 @@ impl ExtensionSource<Session, ExtensionConfig> for GooseExtensions {
             // carry still dispatches, so the definition travels in the transcript and
             // the head never moves. The roster is the session's capability list and
             // it does not shrink, or the head would drift for the opposite reason.
-            tools.retain(|tool| !self.deferral.defers(tool));
+            //
+            // Under `stub` the name stays in the block behind a one-property stand-in,
+            // because an engine whose tool-call grammar enumerates the request's tools
+            // cannot name a missing one at all. The stand-in is fixed for the session,
+            // so the head is as stable as the removal is.
+            tools = if self.deferral.uses_stubs() {
+                tools
+                    .into_iter()
+                    .map(|tool| {
+                        if self.deferral.defers(&tool) {
+                            stub(&tool)
+                        } else {
+                            tool
+                        }
+                    })
+                    .collect()
+            } else {
+                tools.retain(|tool| !self.deferral.defers(tool));
+                tools
+            };
         }
         Ok(tools)
     }
@@ -311,14 +350,26 @@ impl ExtensionSource<Session, ExtensionConfig> for GooseExtensions {
                 .map(|tool| tool.name.to_string())
                 .collect();
             names.sort();
-            parts.push(("mcp_tools".to_string(), format!(
-                "Tools you can call, by name: {}. Every one of them is callable as it stands. They are missing from \
+            let instruction = if self.deferral.uses_stubs() {
+                "Every one of them is callable as it stands. They appear in your tool list with a single \
+                 `arguments_json` property because their argument schemas are withheld: call one to load its \
+                 definition — that call returns the schema and does not run the tool — then call it again with \
+                 the real arguments serialized as a JSON object in arguments_json. enable_tools does the same \
+                 thing by name, and loading a definition never changes your tool list."
+            } else {
+                "Every one of them is callable as it stands. They are missing from \
                  your tool list because their argument schemas are withheld, not because they are unavailable — so \
                  call one directly whenever you already know the arguments it takes, and call enable_tools with its \
                  exact name only when you need to see the arguments it takes. Loading a definition does not make a \
-                 tool callable, and enable_tools does not execute one.",
-                names.join(", ")
-            )));
+                 tool callable, and enable_tools does not execute one."
+            };
+            parts.push((
+                "mcp_tools".to_string(),
+                format!(
+                    "Tools you can call, by name: {}. {instruction}",
+                    names.join(", ")
+                ),
+            ));
         }
         Ok(parts)
     }
@@ -364,6 +415,11 @@ impl ToolDeferral {
         self.strategy.defers_tools()
     }
 
+    /// Whether a withheld tool travels as a stand-in instead of being removed.
+    fn uses_stubs(&self) -> bool {
+        self.strategy.uses_stubs()
+    }
+
     fn defers(&self, tool: &Tool) -> bool {
         is_tool_visible_to_model(tool)
             && !self.always_load_tools.contains(tool.name.as_ref())
@@ -395,6 +451,15 @@ fn takes_no_arguments(tool: &Tool) -> bool {
         .get("properties")
         .and_then(|properties| properties.as_object())
         .is_none_or(|properties| properties.is_empty())
+}
+
+/// A tool's definition as it travels in the transcript: name, description and schema.
+fn definition_entry(tool: &Tool) -> serde_json::Value {
+    serde_json::json!({
+        "name": tool.name,
+        "description": tool.description.as_deref().unwrap_or_default(),
+        "input_schema": serde_json::Value::Object(tool.input_schema.as_ref().clone()),
+    })
 }
 
 /// Advertises and answers `enable_tools` while [`ToolDeferral`] applies.
@@ -462,11 +527,7 @@ impl ToolDeferralOperation {
                 .iter()
                 .find(|tool| tool.name == name.as_str())
                 .expect("every requested name was found above");
-            entries.push(serde_json::json!({
-                "name": name,
-                "description": tool.description.as_deref().unwrap_or_default(),
-                "input_schema": serde_json::Value::Object(tool.input_schema.as_ref().clone()),
-            }));
+            entries.push(definition_entry(tool));
         }
         CallToolResult::structured(serde_json::json!({
             "tools": entries,
@@ -562,6 +623,92 @@ impl Operation<Session, GooseEffect> for ToolDeferralOperation {
                 Ok(result),
                 request.metadata.as_ref(),
             );
+        }
+        let response = emit.message(response);
+        applied([response.into()])
+    }
+}
+
+/// Answers the first call to a stand-in with the tool's definition instead of running it.
+///
+/// A stand-in exists so the name stays legal on an engine whose tool-call grammar
+/// enumerates the tools it was sent, and it carries the arguments as a string because
+/// only a string escapes that grammar. What it cannot carry is the schema — that is the
+/// withheld half. So the first call loads it: deterministic, one hop, and a plain tail
+/// append in the transcript. Every call after it runs against the schema the transcript
+/// now holds. This runs before approval, so a schema load never asks for one.
+pub struct StubDefinitionOperation {
+    tools: Arc<StdMutex<Option<Arc<ToolSnapshot>>>>,
+    deferral: Arc<ToolDeferral>,
+}
+
+impl StubDefinitionOperation {
+    pub fn new(
+        tools: Arc<StdMutex<Option<Arc<ToolSnapshot>>>>,
+        deferral: Arc<ToolDeferral>,
+    ) -> Self {
+        Self { tools, deferral }
+    }
+}
+
+#[async_trait]
+impl Operation<Session, GooseEffect> for StubDefinitionOperation {
+    fn name(&self) -> &'static str {
+        "stub_definitions"
+    }
+
+    async fn run(
+        &self,
+        _session: &Session,
+        conversation: &Conversation,
+        emit: &Emitter,
+    ) -> Result<OperationResult<GooseEffect>> {
+        if !self.deferral.uses_stubs() {
+            return not_applicable();
+        }
+        let Some(tools) = self
+            .tools
+            .lock()
+            .expect("tool snapshot unavailable")
+            .clone()
+        else {
+            return not_applicable();
+        };
+        let messages = messages_since_kickoff(conversation)?;
+        let described = described_tools(conversation);
+        let lease_tools = tools.mcp.tools().await;
+        let mut response = Message::user();
+        for (request, disposition) in pending_tool_requests(messages) {
+            if disposition != ToolDisposition::Execute {
+                continue;
+            }
+            let Ok(call) = &request.tool_call else {
+                continue;
+            };
+            if call.name == ENABLE_TOOLS || described.contains(call.name.as_ref()) {
+                continue;
+            }
+            let Some(tool) = lease_tools
+                .iter()
+                .find(|tool| tool.name == call.name)
+                .filter(|tool| self.deferral.defers(tool))
+            else {
+                continue;
+            };
+            let result = CallToolResult::structured(serde_json::json!({
+                SCHEMA_LOADED_FOR: tool.name,
+                "tools": [definition_entry(tool)],
+                "note": "This call returned the argument schema and did not run the tool. Call it again \
+                         with the real arguments serialized as a JSON object in arguments_json.",
+            }));
+            response.add_tool_response_with_metadata(
+                request.id,
+                Ok(result),
+                request.metadata.as_ref(),
+            );
+        }
+        if response.content.is_empty() {
+            return not_applicable();
         }
         let response = emit.message(response);
         applied([response.into()])
