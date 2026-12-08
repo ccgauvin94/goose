@@ -12,14 +12,14 @@ use rmcp::model::{
 };
 
 use crate::agents::extension::{ExtensionConfig, ExtensionInfo};
-use crate::agents::extension_manager::McpLease;
+use crate::agents::extension_manager::{get_tool_owner, McpLease};
 use crate::agents::extension_runtime::{ExtensionSource, ToolCallBatch};
 use crate::agents::reply_parts::is_tool_visible_to_model;
 use crate::agents::state_machine::{
     applied, messages_since_kickoff, not_applicable, Emitter, GooseEffect, Operation,
     OperationResult,
 };
-use crate::agents::tool_deferral::{stub, ToolDeferralStrategy, SCHEMA_LOADED_FOR};
+use crate::agents::tool_deferral::{dispatcher, stub, ToolDeferralStrategy, SCHEMA_LOADED_FOR};
 use crate::agents::tool_execution::ToolCallResult;
 use crate::agents::tool_snapshot::ToolSnapshot;
 use crate::agents::AgentEvent;
@@ -34,11 +34,47 @@ use std::sync::{Arc, Mutex as StdMutex};
 use tracing_futures::Instrument;
 
 const ENABLE_TOOLS: &str = "enable_tools";
+const FIND_TOOLS: &str = "find_tools";
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct EnableToolsParams {
     /// Exact MCP tool names to make available on the next response.
     tool_names: Vec<String>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct FindToolsParams {
+    /// A word, a phrase, or an extension name.
+    query: String,
+}
+
+fn find_tools_tool() -> Result<Tool> {
+    let schema: rmcp::model::JsonObject = serde_json::from_value(serde_json::to_value(
+        schemars::schema_for!(FindToolsParams),
+    )?)?;
+    Ok(Tool::new(
+        FIND_TOOLS,
+        "List the tools that match a word, a phrase, or an extension name. It returns names and \
+         one-line descriptions and does not run anything; call enable_tools with one of the names \
+         to see the arguments it takes.",
+        schema,
+    )
+    .annotate(ToolAnnotations::new().read_only(true)))
+}
+
+/// The first line of a description, trimmed to something that fits a list.
+fn one_line(description: &str, limit: usize) -> String {
+    let line = description
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    if line.chars().count() <= limit {
+        return line.to_string();
+    }
+    let mut cut: String = line.chars().take(limit.saturating_sub(1)).collect();
+    cut.push('…');
+    cut
 }
 
 fn enable_tools_tool() -> Result<Tool> {
@@ -273,7 +309,23 @@ impl ExtensionSource<Session, ExtensionConfig> for GooseExtensions {
             // because an engine whose tool-call grammar enumerates the request's tools
             // cannot name a missing one at all. The stand-in is fixed for the session,
             // so the head is as stable as the removal is.
-            tools = if self.deferral.uses_stubs() {
+            tools = if self.deferral.uses_index() {
+                // One call verb per extension. The head then costs O(extensions) instead of
+                // O(tools): a name and an argument bag travel in the verb's arguments, which
+                // no grammar constrains, and `find_tools`/`enable_tools` are how the model
+                // learns what exists. Sorted by owner so the block is byte-stable.
+                let mut kept = Vec::new();
+                let mut owners = std::collections::BTreeSet::new();
+                for tool in tools {
+                    if self.deferral.defers(&tool) {
+                        owners.insert(owner_of(&tool));
+                    } else {
+                        kept.push(tool);
+                    }
+                }
+                kept.extend(owners.into_iter().map(|owner| dispatcher(&owner)));
+                kept
+            } else if self.deferral.uses_stubs() {
                 tools
                     .into_iter()
                     .map(|tool| {
@@ -339,13 +391,36 @@ impl ExtensionSource<Session, ExtensionConfig> for GooseExtensions {
         let publishes = self.deferral.publishes_deferred_names();
         let mut parts = extension_prompt_parts(&extensions, publishes);
         if publishes {
+            let deferred = self.deferral.deferred(lease).await;
+            if self.deferral.uses_index() {
+                // The index is the head: extension names and counts, never tool names. The
+                // head therefore costs O(extensions) and does not move when a tool is added,
+                // removed or discovered — which is the point of withholding everything.
+                let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
+                for tool in &deferred {
+                    *counts.entry(owner_of(tool)).or_default() += 1;
+                }
+                let index = counts
+                    .iter()
+                    .map(|(owner, count)| format!("{owner} ({count} tools)"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                parts.push((
+                    "mcp_tools".to_string(),
+                    format!(
+                        "Tools are reached through one call verb per extension: call `<extension>__call` \
+                         with `tool` set to the tool's name and `arguments` set to its arguments. The first \
+                         call to a tool returns its definition and does not run it; every call after that \
+                         runs. Extensions: {index}. Call find_tools with a word or an extension name to see \
+                         what an extension offers."
+                    ),
+                ));
+                return Ok(parts);
+            }
             // The roster is the head and therefore fixed for the life of the session:
             // every name in it stays in it. Soft-enabled means exactly this — the name
             // is callable as it stands, and only its argument schema is withheld.
-            let mut names: Vec<_> = self
-                .deferral
-                .deferred(lease)
-                .await
+            let mut names: Vec<_> = deferred
                 .into_iter()
                 .map(|tool| tool.name.to_string())
                 .collect();
@@ -420,6 +495,11 @@ impl ToolDeferral {
         self.strategy.uses_stubs()
     }
 
+    /// Whether names and schemas are both behind a per-extension call verb.
+    fn uses_index(&self) -> bool {
+        self.strategy.uses_index()
+    }
+
     fn defers(&self, tool: &Tool) -> bool {
         is_tool_visible_to_model(tool)
             && !self.always_load_tools.contains(tool.name.as_ref())
@@ -451,6 +531,17 @@ fn takes_no_arguments(tool: &Tool) -> bool {
         .get("properties")
         .and_then(|properties| properties.as_object())
         .is_none_or(|properties| properties.is_empty())
+}
+
+/// The extension a tool belongs to: its owner metadata, or the qualifier in its name.
+fn owner_of(tool: &Tool) -> String {
+    get_tool_owner(tool)
+        .or_else(|| {
+            tool.name
+                .split_once("__")
+                .map(|(owner, _)| owner.to_string())
+        })
+        .unwrap_or_else(|| "tools".to_string())
 }
 
 /// A tool's definition as it travels in the transcript: name, description and schema.
@@ -535,6 +626,81 @@ impl ToolDeferralOperation {
                      tool list; that list only carries the schemas of tools that were loaded up front.",
         }))
     }
+
+    /// Answers `find_tools`: names and one-line descriptions, ranked by how much of the query
+    /// they carry. Nothing here runs a tool, and the answer is an ordinary tail append.
+    async fn find_tools(&self, lease: &McpLease, call: &CallToolRequestParams) -> CallToolResult {
+        let params = serde_json::from_value::<FindToolsParams>(serde_json::Value::Object(
+            call.arguments.clone().unwrap_or_default(),
+        ));
+        let Ok(params) = params else {
+            return CallToolResult::error(vec![ContentBlock::text(
+                "find_tools takes a `query`: a word, a phrase, or an extension name.",
+            )]);
+        };
+        let query = params.query.trim().to_ascii_lowercase();
+        if query.is_empty() {
+            return CallToolResult::error(vec![ContentBlock::text(
+                "find_tools takes a `query`: a word, a phrase, or an extension name.",
+            )]);
+        }
+        let tokens: Vec<&str> = query.split_whitespace().collect();
+        let tools: Vec<_> = lease
+            .tools()
+            .await
+            .into_iter()
+            .filter(is_tool_visible_to_model)
+            .collect();
+        let mut scored: Vec<(usize, &Tool)> = tools
+            .iter()
+            .filter_map(|tool| {
+                let name = tool.name.to_ascii_lowercase();
+                let owner = owner_of(tool).to_ascii_lowercase();
+                let description = tool
+                    .description
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let mut score = 0;
+                for token in &tokens {
+                    if name.contains(token) {
+                        score += 3;
+                    }
+                    if owner == *token {
+                        score += 2;
+                    } else if owner.contains(token) {
+                        score += 1;
+                    }
+                    if description.contains(token) {
+                        score += 1;
+                    }
+                }
+                (score > 0).then_some((score, tool))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+        if scored.is_empty() {
+            return CallToolResult::structured(serde_json::json!({
+                "tools": [],
+                "note": format!("Nothing matches {query:?}. Try a single word, or an extension name."),
+            }));
+        }
+        let entries: Vec<_> = scored
+            .iter()
+            .take(15)
+            .map(|(_, tool)| {
+                serde_json::json!({
+                    "name": tool.name,
+                    "description": one_line(tool.description.as_deref().unwrap_or_default(), 140),
+                })
+            })
+            .collect();
+        CallToolResult::structured(serde_json::json!({
+            "tools": entries,
+            "note": "Call one through its extension's `__call` verb, with the name in `tool` and its \
+                     arguments in `arguments`; call enable_tools with the name to see the arguments first.",
+        }))
+    }
 }
 
 /// The names closest to `name`, for a misspelling in the roster: a 300-name list on a
@@ -575,10 +741,12 @@ impl Operation<Session, GooseEffect> for ToolDeferralOperation {
     }
 
     async fn inference_tools(&self, _session: &Session) -> Result<Vec<Tool>> {
-        Ok(if self.deferral.publishes_deferred_names() {
-            vec![enable_tools_tool()?]
-        } else {
+        Ok(if !self.deferral.publishes_deferred_names() {
             Vec::new()
+        } else if self.deferral.uses_index() {
+            vec![find_tools_tool()?, enable_tools_tool()?]
+        } else {
+            vec![enable_tools_tool()?]
         })
     }
 
@@ -596,7 +764,7 @@ impl Operation<Session, GooseEffect> for ToolDeferralOperation {
                     && request
                         .tool_call
                         .as_ref()
-                        .is_ok_and(|call| call.name == ENABLE_TOOLS)
+                        .is_ok_and(|call| call.name == ENABLE_TOOLS || call.name == FIND_TOOLS)
             })
             .collect();
         if requests.is_empty() {
@@ -617,7 +785,11 @@ impl Operation<Session, GooseEffect> for ToolDeferralOperation {
                 .tool_call
                 .as_ref()
                 .expect("selected calls are parsed");
-            let result = self.enable_tools(&tools.mcp, call, &described).await;
+            let result = if call.name == FIND_TOOLS {
+                self.find_tools(&tools.mcp, call).await
+            } else {
+                self.enable_tools(&tools.mcp, call, &described).await
+            };
             response.add_tool_response_with_metadata(
                 request.id,
                 Ok(result),
@@ -663,7 +835,7 @@ impl Operation<Session, GooseEffect> for StubDefinitionOperation {
         conversation: &Conversation,
         emit: &Emitter,
     ) -> Result<OperationResult<GooseEffect>> {
-        if !self.deferral.uses_stubs() {
+        if !(self.deferral.uses_stubs() || self.deferral.uses_index()) {
             return not_applicable();
         }
         let Some(tools) = self
@@ -685,7 +857,10 @@ impl Operation<Session, GooseEffect> for StubDefinitionOperation {
             let Ok(call) = &request.tool_call else {
                 continue;
             };
-            if call.name == ENABLE_TOOLS || described.contains(call.name.as_ref()) {
+            if call.name == ENABLE_TOOLS
+                || call.name == FIND_TOOLS
+                || described.contains(call.name.as_ref())
+            {
                 continue;
             }
             let Some(tool) = lease_tools

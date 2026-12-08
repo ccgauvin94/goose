@@ -188,6 +188,53 @@ async fn configured_tools_remain_eager_with_deferral() -> Result<()> {
 }
 
 #[tokio::test]
+async fn find_tools_lists_what_an_extension_offers() -> Result<()> {
+    let (pipeline, api) = test_pipeline().await?;
+    let pipeline = pipeline.with_index_tools();
+    api.on("what can I add")
+        .call("find_tools", json!({"query": "add"}))
+        .times(1);
+    // The answer carries the tool's name, which is how the model learns what to call.
+    api.on(r#""calculator__add""#).reply("found it");
+
+    let result = pipeline.run(["what can I add"]).await?;
+
+    assert!(api.calls()[0].advertises_tool("find_tools"));
+    result.assert_message(-1, Agent, "found it");
+    Ok(())
+}
+
+#[tokio::test]
+async fn index_tools_reach_a_tool_through_its_extensions_call_verb() -> Result<()> {
+    let (pipeline, api) = test_pipeline().await?;
+    let pipeline = pipeline.with_index_tools();
+    let verb = "calculator__call";
+    api.on("add one")
+        .call(verb, json!({"tool": ADD, "arguments": value(1)}))
+        .times(1);
+    // The first call to a tool behind the index answers with its definition; the retry runs.
+    api.on(r#""input_schema""#)
+        .call(verb, json!({"tool": ADD, "arguments": value(1)}))
+        .times(1);
+    api.on("result: 1").reply("one");
+
+    let result = pipeline.run(["add one"]).await?;
+
+    let first = &api.calls()[0];
+    assert!(first.advertises_tool(verb));
+    assert!(!first.advertises_tool(ADD));
+    assert!(first.system_contains("one call verb per extension"));
+    // Two calls, one execution: the rewrite turned the verb into the real tool, and the
+    // first of the two was the schema load.
+    assert_eq!(pipeline.calculator_total(), 1);
+    result.assert_message(-1, Agent, "one");
+    // The block never gains the tool, however much is discovered through it.
+    let calls = api.calls();
+    assert!(!calls.last().unwrap().advertises_tool(ADD));
+    Ok(())
+}
+
+#[tokio::test]
 async fn stub_tools_load_their_schema_on_the_first_call() -> Result<()> {
     let (pipeline, api) = test_pipeline().await?;
     let pipeline = pipeline.with_stub_tools();

@@ -40,6 +40,10 @@ pub enum ToolDeferralStrategy {
     /// Schemas are withheld and a one-property stand-in carries each name, so the name
     /// stays legal on an engine whose tool-call grammar enumerates the tools it was sent.
     Stub,
+    /// Schemas and names are both withheld; one call verb per extension carries them, and
+    /// the prompt indexes extensions rather than tools. The head stops growing with the
+    /// tool surface: `find_tools` and `enable_tools` are the only way to see names.
+    Index,
 }
 
 impl ToolDeferralStrategy {
@@ -49,6 +53,7 @@ impl ToolDeferralStrategy {
         match value {
             Some("lookup") => Self::Lookup,
             Some("stub") => Self::Stub,
+            Some("index") => Self::Index,
             _ => Self::Off,
         }
     }
@@ -61,6 +66,11 @@ impl ToolDeferralStrategy {
     /// Whether a withheld tool is represented by a stand-in rather than removed.
     pub(crate) fn uses_stubs(self) -> bool {
         matches!(self, Self::Stub)
+    }
+
+    /// Whether names and schemas are both behind a per-extension call verb.
+    pub(crate) fn uses_index(self) -> bool {
+        matches!(self, Self::Index)
     }
 }
 
@@ -118,6 +128,101 @@ pub(crate) fn is_stub(tool: &Tool) -> bool {
         .and_then(|meta| meta.0.get(STUB_META_KEY))
         .and_then(Value::as_bool)
         .unwrap_or(false)
+}
+
+/// Set on a per-extension call verb, naming the extension it dispatches into.
+pub(crate) const DISPATCHER_META_KEY: &str = "goose_index_dispatcher";
+
+/// The suffix that makes a call verb out of an extension name: `nextcloud__call`.
+pub(crate) const DISPATCHER_SUFFIX: &str = "__call";
+
+/// The two fields a call verb takes: the tool's name, and its arguments.
+pub(crate) const TOOL_FIELD: &str = "tool";
+pub(crate) const ARGUMENTS_FIELD: &str = "arguments";
+
+/// What a call verb publishes: a name to resolve and an argument bag to hand on.
+///
+/// The name is a string on purpose — a guided decoder can constrain a tool's *name* slot to
+/// the tools it was sent, but it cannot constrain the inside of a string, which is how a
+/// name that is not in the block stays callable. The bag is unconstrained for the same
+/// reason one level down.
+pub(crate) fn dispatcher_schema() -> JsonObject {
+    json!({
+        "type": "object",
+        "properties": {
+            TOOL_FIELD: {"type": "string"},
+            ARGUMENTS_FIELD: {},
+        },
+        "required": [TOOL_FIELD],
+    })
+    .as_object()
+    .cloned()
+    .unwrap_or_default()
+}
+
+/// The call verb for one extension: fixed for the session, ~47 tokens, and the only thing
+/// that extension costs the head no matter how many tools sit behind it.
+pub(crate) fn dispatcher(owner: &str) -> Tool {
+    let mut meta = JsonObject::new();
+    meta.insert(
+        DISPATCHER_META_KEY.to_string(),
+        Value::String(owner.to_string()),
+    );
+    meta.insert(
+        "goose_extension".to_string(),
+        Value::String(owner.to_string()),
+    );
+    let mut tool = Tool::new(
+        format!("{owner}{DISPATCHER_SUFFIX}"),
+        format!("Call a {owner} tool by name."),
+        dispatcher_schema(),
+    );
+    tool.meta = Some(MetaObject(meta));
+    tool
+}
+
+/// The extension a call verb dispatches into, if this tool is one.
+pub(crate) fn dispatcher_owner(tool: &Tool) -> Option<String> {
+    tool.meta
+        .as_ref()
+        .and_then(|meta| meta.0.get(DISPATCHER_META_KEY))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+/// The real call a call verb carries: the tool's name, bare or fully qualified, and the
+/// arguments it was given. `None` when the call names nothing.
+pub(crate) fn dispatcher_call(
+    owner: &str,
+    arguments: Option<&JsonObject>,
+) -> Option<(String, Option<JsonObject>)> {
+    let arguments = arguments?;
+    let name = arguments.get(TOOL_FIELD)?.as_str()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let prefix = format!("{owner}__");
+    // The lease qualifies every MCP tool name with its owner, so a bare name from the model
+    // has to be qualified before it can dispatch; a name that already carries the prefix is
+    // taken as it stands.
+    let name = if name.starts_with(&prefix) {
+        name.to_string()
+    } else {
+        format!("{owner}__{name}")
+    };
+    let inner = match arguments.get(ARGUMENTS_FIELD) {
+        Some(Value::Object(object)) => Some(object.clone()),
+        Some(Value::String(text)) => {
+            serde_json::from_str::<Value>(text.trim())
+                .ok()
+                .and_then(|value| match value {
+                    Value::Object(object) => Some(object),
+                    _ => None,
+                })
+        }
+        _ => None,
+    };
+    Some((name, inner))
 }
 
 /// The arguments a stand-in carried, unwrapped from `arguments_json`.

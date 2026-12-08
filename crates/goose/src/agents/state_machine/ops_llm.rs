@@ -74,14 +74,24 @@ fn prepare_tool_requests(message: &mut Message, advertised_tools: &[rmcp::model:
         else {
             continue;
         };
-        let schema = serde_json::Value::Object(tool.input_schema.as_ref().clone());
-        if crate::agents::tool_deferral::is_stub(tool) {
+        if let Some(owner) = crate::agents::tool_deferral::dispatcher_owner(tool) {
+            // A call verb carries the real call in its arguments. Rewrite it here — the one
+            // place every model-emitted call passes through — so approval, policy, coercion
+            // and dispatch all see the tool the model actually meant, by its own name.
+            if let Some((name, arguments)) =
+                crate::agents::tool_deferral::dispatcher_call(&owner, tool_call.arguments.as_ref())
+            {
+                tool_call.name = name.into();
+                tool_call.arguments = arguments;
+            }
+        } else if crate::agents::tool_deferral::is_stub(tool) {
             // A stand-in's schema is not the tool's: coerce nothing against it, and take
             // the real arguments out of the string the engine was able to generate. A
             // call that ignored the envelope keeps its arguments as they came.
             tool_call.arguments =
                 crate::agents::tool_deferral::unwrapped_arguments(tool_call.arguments.take());
         } else {
+            let schema = serde_json::Value::Object(tool.input_schema.as_ref().clone());
             tool_call.arguments = crate::agents::reply_parts::coerce_tool_arguments(
                 tool_call.arguments.clone(),
                 &schema,
