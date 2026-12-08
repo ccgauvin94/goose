@@ -75,23 +75,16 @@ pub(crate) const ARGUMENTS_JSON: &str = "arguments_json";
 /// the schema is loaded without having to guess from the payload's shape.
 pub(crate) const SCHEMA_LOADED_FOR: &str = "schema_loaded_for";
 
-const STUB_DESCRIPTION: &str =
-    "Argument schema not loaded. Call this to load it: the call returns the definition and does \
-     not run the tool. Then call again with the real arguments serialized as a JSON object in \
-     arguments_json.";
+const STUB_DESCRIPTION: &str = "Call to load its argument schema.";
 
 /// The schema every stand-in publishes: one string, because a string is the only JSON
-/// value whose contents a guided decoder cannot constrain.
+/// value whose contents a guided decoder cannot constrain. Everything else — that the call
+/// loads the definition instead of running the tool — is said once in the roster, because
+/// repeating it per tool is what makes 285 stand-ins expensive.
 pub(crate) fn stub_schema() -> JsonObject {
     json!({
         "type": "object",
-        "properties": {
-            ARGUMENTS_JSON: {
-                "type": "string",
-                "description": "The tool's arguments as a JSON object, serialized into this string.",
-            }
-        },
-        "required": [ARGUMENTS_JSON],
+        "properties": {ARGUMENTS_JSON: {"type": "string"}},
     })
     .as_object()
     .cloned()
