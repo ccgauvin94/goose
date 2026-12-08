@@ -409,10 +409,12 @@ impl ExtensionSource<Session, ExtensionConfig> for GooseExtensions {
                     "mcp_tools".to_string(),
                     format!(
                         "Tools are reached through one call verb per extension: call `<extension>__call` \
-                         with `tool` set to the tool's name and `arguments` set to its arguments. The first \
-                         call to a tool returns its definition and does not run it; every call after that \
-                         runs. Extensions: {index}. Call find_tools with a word or an extension name to see \
-                         what an extension offers."
+                         with `tool` set to the tool's name and `arguments` set to its arguments. Tool names \
+                         are not in your tool list, and calling one directly does not work. The first call \
+                         to a tool returns its definition and does not run it; every call after that runs. \
+                         For example, `nextcloud__call` with {{\"tool\": \"nc_calendar_list_events\", \
+                         \"arguments\": {{\"calendar_name\": \"Personal\"}}}}. Extensions: {index}. Call \
+                         find_tools with a word or an extension name to see what an extension offers."
                     ),
                 ));
                 return Ok(parts);
@@ -501,9 +503,15 @@ impl ToolDeferral {
     }
 
     fn defers(&self, tool: &Tool) -> bool {
-        is_tool_visible_to_model(tool)
-            && !self.always_load_tools.contains(tool.name.as_ref())
-            && !takes_no_arguments(tool)
+        if !is_tool_visible_to_model(tool) || self.always_load_tools.contains(tool.name.as_ref()) {
+            return false;
+        }
+        // A zero-argument tool is normally declared, because there is nothing to withhold
+        // and an undeclared call is never emitted. Under `index` that reasoning inverts:
+        // every name is behind a call verb, so declaring one only gives the model a
+        // fallback it can loop on — which is exactly what Qwen4 did with
+        // `nc_calendar_list_calendars` (108 calls in a row) while it wanted another tool.
+        self.strategy.uses_index() || !takes_no_arguments(tool)
     }
 
     async fn deferred(&self, lease: &McpLease) -> Vec<Tool> {
@@ -588,6 +596,20 @@ impl ToolDeferralOperation {
             .into_iter()
             .filter(is_tool_visible_to_model)
             .collect();
+        // A call verb is advertised, so a model that reads its tool list will ask for the
+        // verb's definition as if it were a tool. Say what it is instead of calling it an
+        // unknown name — the error costs a hop and, on a small model, the whole attempt.
+        let mut verbs = Vec::new();
+        let mut wanted = Vec::new();
+        for name in &params.tool_names {
+            match name.strip_suffix(crate::agents::tool_deferral::DISPATCHER_SUFFIX) {
+                Some(owner) if tools.iter().any(|tool| owner_of(tool) == owner) => {
+                    verbs.push(name.clone())
+                }
+                _ => wanted.push(name.clone()),
+            }
+        }
+        let params = EnableToolsParams { tool_names: wanted };
         if let Some(name) = params
             .tool_names
             .iter()
@@ -620,11 +642,22 @@ impl ToolDeferralOperation {
                 .expect("every requested name was found above");
             entries.push(definition_entry(tool));
         }
-        CallToolResult::structured(serde_json::json!({
-            "tools": entries,
-            "note": "Call these by name exactly as written. They are callable whether or not they appear in your \
-                     tool list; that list only carries the schemas of tools that were loaded up front.",
-        }))
+        let note = if self.deferral.uses_index() {
+            "Call these through their extension's `__call` verb: {\"tool\": \"<name>\", \"arguments\": {…}}. \
+             They are not in your tool list and calling one directly will not work."
+        } else {
+            "Call these by name exactly as written. They are callable whether or not they appear in your \
+             tool list; that list only carries the schemas of tools that were loaded up front."
+        };
+        let mut payload = serde_json::json!({"tools": entries, "note": note});
+        if !verbs.is_empty() {
+            payload["verbs"] = serde_json::json!(verbs);
+            payload["verbs_note"] = serde_json::json!(
+                "A `__call` entry is a verb, not a tool: call it with the tool's name in `tool` and its \
+                 arguments in `arguments`."
+            );
+        }
+        CallToolResult::structured(payload)
     }
 
     /// Answers `find_tools`: names and one-line descriptions, ranked by how much of the query
