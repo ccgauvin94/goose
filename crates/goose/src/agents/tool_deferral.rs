@@ -19,7 +19,6 @@
 //! string envelope keeps the arguments expressible, for ~56 tokens a tool instead of
 //! ~610.
 
-use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -75,16 +74,17 @@ pub(crate) const ARGUMENTS_JSON: &str = "arguments_json";
 /// the schema is loaded without having to guess from the payload's shape.
 pub(crate) const SCHEMA_LOADED_FOR: &str = "schema_loaded_for";
 
-const STUB_DESCRIPTION: &str = "Call to load its argument schema.";
-
-/// The schema every stand-in publishes: one string, because a string is the only JSON
-/// value whose contents a guided decoder cannot constrain. Everything else — that the call
-/// loads the definition instead of running the tool — is said once in the roster, because
-/// repeating it per tool is what makes 285 stand-ins expensive.
+/// The schema every stand-in publishes: one property, deliberately unconstrained.
+///
+/// The property has to exist or the model cannot express a call at all, and it has to be
+/// *open* — a `{"type": "string"}` slot makes both engines double-encode the arguments,
+/// while an unconstrained slot lets them emit the object directly. Measured: 39 tokens a
+/// stand-in against 21 for the provider's bare wrapper, i.e. ~18 tokens of schema for a
+/// tool whose real definition costs hundreds.
 pub(crate) fn stub_schema() -> JsonObject {
     json!({
         "type": "object",
-        "properties": {ARGUMENTS_JSON: {"type": "string"}},
+        "properties": {ARGUMENTS_JSON: {}},
     })
     .as_object()
     .cloned()
@@ -96,7 +96,9 @@ pub(crate) fn stub_schema() -> JsonObject {
 /// coercion still recognise the tool by name.
 pub(crate) fn stub(tool: &Tool) -> Tool {
     let mut stub = tool.clone();
-    stub.description = Some(Cow::Borrowed(STUB_DESCRIPTION));
+    // No description: the roster states the convention once, and 285 copies of a sentence
+    // cost more than the schemas this whole strategy exists to withhold.
+    stub.description = None;
     stub.input_schema = Arc::new(stub_schema());
     stub.output_schema = None;
     let mut meta = tool
@@ -120,25 +122,30 @@ pub(crate) fn is_stub(tool: &Tool) -> bool {
 
 /// The arguments a stand-in carried, unwrapped from `arguments_json`.
 ///
-/// `None` only when there were no arguments at all. A call that did not use the envelope
-/// is returned unchanged: an engine that does not constrain tool names may emit the real
-/// arguments directly, and those must reach the tool as they always have. So is a string
-/// that is not a JSON object — the tool's own validation should say what is wrong, not
-/// goose quietly substituting an empty call.
+/// Both shapes reach here because both engines reach for a different one: a string holding
+/// JSON (what a `{"type": "string"}` slot produces) and the object itself (what the
+/// unconstrained slot produces). `None` only when there were no arguments at all, and a
+/// call that ignored the envelope is returned unchanged — an engine that does not constrain
+/// tool names may emit the real arguments directly, and those must reach the tool as they
+/// always have. So is a value that is neither: the tool's own validation should say what is
+/// wrong, not goose quietly substituting an empty call.
 pub(crate) fn unwrapped_arguments(arguments: Option<JsonObject>) -> Option<JsonObject> {
     let arguments = arguments?;
     if arguments.len() != 1 {
         return Some(arguments);
     }
-    let Some(Value::String(text)) = arguments.get(ARGUMENTS_JSON) else {
-        return Some(arguments);
-    };
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Some(JsonObject::new());
-    }
-    match serde_json::from_str::<Value>(trimmed) {
-        Ok(Value::Object(inner)) => Some(inner),
+    match arguments.get(ARGUMENTS_JSON) {
+        Some(Value::Object(inner)) => Some(inner.clone()),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Some(JsonObject::new());
+            }
+            match serde_json::from_str::<Value>(trimmed) {
+                Ok(Value::Object(inner)) => Some(inner),
+                _ => Some(arguments),
+            }
+        }
         _ => Some(arguments),
     }
 }
@@ -259,6 +266,26 @@ mod tests {
         arguments.insert(
             ARGUMENTS_JSON.to_string(),
             json!("{\"calendar_id\": 21, \"start\": \"2026-12-08\"}"),
+        );
+        assert_eq!(
+            unwrapped_arguments(Some(arguments)),
+            Some(
+                json!({"calendar_id": 21, "start": "2026-12-08"})
+                    .as_object()
+                    .unwrap()
+                    .clone()
+            )
+        );
+    }
+
+    #[test]
+    fn the_object_a_stand_in_carries_unwraps_too() {
+        // The unconstrained slot lets both engines emit the object itself rather than a
+        // string holding one, which avoids double-encoding on the way in.
+        let mut arguments = rmcp::model::JsonObject::new();
+        arguments.insert(
+            ARGUMENTS_JSON.to_string(),
+            json!({"calendar_id": 21, "start": "2026-12-08"}),
         );
         assert_eq!(
             unwrapped_arguments(Some(arguments)),
