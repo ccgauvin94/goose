@@ -305,6 +305,12 @@ impl TestPipeline {
         self
     }
 
+    pub(super) fn with_stub_tools(mut self) -> Self {
+        assert!(!self.services.initialized());
+        self.turn_settings.deferral = ToolDeferralStrategy::Stub;
+        self
+    }
+
     pub(super) fn with_max_turns(mut self, max_turns: u32) -> Self {
         self.max_turns = max_turns;
         self
@@ -1268,9 +1274,10 @@ impl TestRun {
     }
 }
 
-const TOOL_OPERATIONS: [&str; 8] = [
+const TOOL_OPERATIONS: [&str; 9] = [
     "final_output",
     "tool_approval",
+    "stub_definitions",
     "skills",
     "expired_tools",
     "extensions",

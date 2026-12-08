@@ -188,6 +188,46 @@ async fn configured_tools_remain_eager_with_deferral() -> Result<()> {
 }
 
 #[tokio::test]
+async fn stub_tools_load_their_schema_on_the_first_call() -> Result<()> {
+    let (pipeline, api) = test_pipeline().await?;
+    let pipeline = pipeline.with_stub_tools();
+    api.on("add one")
+        .call(ADD, json!({"arguments_json": "{}"}))
+        .times(1);
+    // The definition comes back as the answer to that call, so the model can retry with
+    // the real arguments inside the string the engine is able to generate.
+    api.on(r#""input_schema""#)
+        .call(ADD, json!({"arguments_json": "{\"value\": 1}"}))
+        .times(1);
+    api.on("result: 1").reply("one");
+
+    let result = pipeline.run(["add one"]).await?;
+
+    // The name is in the block behind a stand-in — that is what an engine whose tool
+    // grammar enumerates the request's tools needs — and the real schema is still absent.
+    let first = &api.calls()[0];
+    assert!(first.advertises_tool(ADD));
+    let schema = first.tool_schema(ADD).expect("the stand-in is advertised");
+    assert!(schema["properties"].get("arguments_json").is_some());
+    assert!(schema["properties"].get("value").is_none());
+    assert!(first.system_contains(ADD));
+    // Two calls, one execution: the first call loaded the definition instead of running
+    // the tool, and the retry carried the real arguments inside the string.
+    assert_eq!(pipeline.calculator_total(), 1);
+    result.assert_message(-1, Agent, "one");
+
+    // Loading a definition never moves the head: the request that ran the tool still
+    // advertises the stand-in, not the schema that came back in the transcript.
+    let calls = api.calls();
+    let last = calls.last().unwrap();
+    assert!(last.advertises_tool(ADD));
+    assert!(last.tool_schema(ADD).unwrap()["properties"]
+        .get("value")
+        .is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn deferred_tools_follow_the_conversation_lifecycle() -> Result<()> {
     let (pipeline, api) = test_pipeline().await?;
     let pipeline = pipeline.with_deferred_tools();

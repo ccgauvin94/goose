@@ -1,10 +1,30 @@
 //! How much of a tool's schema goose hands the model up front.
 //!
-//! One strategy withholds MCP tool schemas: the prompt publishes discovery
-//! (goose's own `enable_tools` loop), and the provider does not see a withheld
-//! schema until the transcript carries it.
+//! Two strategies withhold MCP tool schemas, and they differ in what stands in for
+//! the withheld definition:
+//!
+//! * `lookup` removes the tool from the request and publishes its name in the prompt.
+//!   The model asks for the definition with `enable_tools`, and calling a name the
+//!   request does not carry works only on a provider that lets it name one anyway.
+//! * `stub` keeps the name in the request behind a one-property stand-in: the real
+//!   arguments travel as JSON text in `arguments_json`, which no guided decoder
+//!   constrains. The first call returns the definition instead of running the tool.
+//!
+//! `stub` exists because a grammar-constrained engine (llama.cpp's tool grammar, and
+//! anything else that builds the name slot from the request's tools) cannot emit a
+//! name it was not given: the name is a closed enumeration there, so `lookup` silently
+//! collapses to "only the zero-argument tools are callable" — measured on Qwen4-35B-A3B
+//! as 99 calls to `nc_calendar_list_calendars` in a row after the definition of
+//! `nc_calendar_list_events` had been loaded. A stand-in keeps the name legal, and the
+//! string envelope keeps the arguments expressible, for ~56 tokens a tool instead of
+//! ~610.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
+use std::sync::Arc;
+
+use rmcp::model::{JsonObject, MetaObject, Tool};
+use serde_json::{json, Value};
 
 use crate::agents::reply_parts::is_tool_visible_to_model;
 use crate::agents::tool_snapshot::ToolSnapshot;
@@ -16,16 +36,20 @@ pub enum ToolDeferralStrategy {
     #[default]
     Off,
     /// Schemas are withheld and the model asks for them with `enable_tools`.
-    /// Portable across providers, because goose does the publishing.
+    /// Portable only across providers that let the model name an undeclared tool.
     Lookup,
+    /// Schemas are withheld and a one-property stand-in carries each name, so the name
+    /// stays legal on an engine whose tool-call grammar enumerates the tools it was sent.
+    Stub,
 }
 
 impl ToolDeferralStrategy {
-    /// `lookup` is matched exactly; anything else, including an unset value, is
-    /// `off`. `lookup` keeps the semantics it had when the setting was a boolean.
+    /// An unset value and anything unrecognised are `off`; the setting is matched
+    /// exactly so a typo fails safe.
     pub(crate) fn from_setting(value: Option<&str>) -> Self {
         match value {
             Some("lookup") => Self::Lookup,
+            Some("stub") => Self::Stub,
             _ => Self::Off,
         }
     }
@@ -33,6 +57,96 @@ impl ToolDeferralStrategy {
     /// Whether MCP tool schemas are kept out of the request at all.
     pub(crate) fn defers_tools(self) -> bool {
         !matches!(self, Self::Off)
+    }
+
+    /// Whether a withheld tool is represented by a stand-in rather than removed.
+    pub(crate) fn uses_stubs(self) -> bool {
+        matches!(self, Self::Stub)
+    }
+}
+
+/// Set on a stand-in so the tool-call path can tell it from the real definition.
+pub(crate) const STUB_META_KEY: &str = "goose_stub_tool";
+
+/// The one property a stand-in carries: the real arguments, as JSON text.
+pub(crate) const ARGUMENTS_JSON: &str = "arguments_json";
+
+/// Named on a definition returned by a stand-in call, so the transcript records that
+/// the schema is loaded without having to guess from the payload's shape.
+pub(crate) const SCHEMA_LOADED_FOR: &str = "schema_loaded_for";
+
+const STUB_DESCRIPTION: &str =
+    "Argument schema not loaded. Call this to load it: the call returns the definition and does \
+     not run the tool. Then call again with the real arguments serialized as a JSON object in \
+     arguments_json.";
+
+/// The schema every stand-in publishes: one string, because a string is the only JSON
+/// value whose contents a guided decoder cannot constrain.
+pub(crate) fn stub_schema() -> JsonObject {
+    json!({
+        "type": "object",
+        "properties": {
+            ARGUMENTS_JSON: {
+                "type": "string",
+                "description": "The tool's arguments as a JSON object, serialized into this string.",
+            }
+        },
+        "required": [ARGUMENTS_JSON],
+    })
+    .as_object()
+    .cloned()
+    .unwrap_or_default()
+}
+
+/// The stand-in for `tool`: same name, same annotations, same owner metadata — only the
+/// description and the argument schema are replaced, so dispatch, approval and argument
+/// coercion still recognise the tool by name.
+pub(crate) fn stub(tool: &Tool) -> Tool {
+    let mut stub = tool.clone();
+    stub.description = Some(Cow::Borrowed(STUB_DESCRIPTION));
+    stub.input_schema = Arc::new(stub_schema());
+    stub.output_schema = None;
+    let mut meta = tool
+        .meta
+        .as_ref()
+        .map(|meta| meta.0.clone())
+        .unwrap_or_default();
+    meta.insert(STUB_META_KEY.to_string(), Value::Bool(true));
+    stub.meta = Some(MetaObject(meta));
+    stub
+}
+
+/// Whether the request carries this tool as a stand-in rather than its definition.
+pub(crate) fn is_stub(tool: &Tool) -> bool {
+    tool.meta
+        .as_ref()
+        .and_then(|meta| meta.0.get(STUB_META_KEY))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// The arguments a stand-in carried, unwrapped from `arguments_json`.
+///
+/// `None` only when there were no arguments at all. A call that did not use the envelope
+/// is returned unchanged: an engine that does not constrain tool names may emit the real
+/// arguments directly, and those must reach the tool as they always have. So is a string
+/// that is not a JSON object — the tool's own validation should say what is wrong, not
+/// goose quietly substituting an empty call.
+pub(crate) fn unwrapped_arguments(arguments: Option<JsonObject>) -> Option<JsonObject> {
+    let arguments = arguments?;
+    if arguments.len() != 1 {
+        return Some(arguments);
+    }
+    let Some(Value::String(text)) = arguments.get(ARGUMENTS_JSON) else {
+        return Some(arguments);
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Some(JsonObject::new());
+    }
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(Value::Object(inner)) => Some(inner),
+        _ => Some(arguments),
     }
 }
 
@@ -56,13 +170,23 @@ pub(crate) async fn deferred_tool_names(
 
 #[cfg(test)]
 mod tests {
-    use super::ToolDeferralStrategy;
+    use rmcp::model::Tool;
+    use serde_json::json;
+
+    use super::{
+        is_stub, stub, unwrapped_arguments, ToolDeferralStrategy, ARGUMENTS_JSON,
+        SCHEMA_LOADED_FOR, STUB_META_KEY,
+    };
 
     #[test]
     fn lookup_is_recognised() {
         assert_eq!(
             ToolDeferralStrategy::from_setting(Some("lookup")),
             ToolDeferralStrategy::Lookup
+        );
+        assert_eq!(
+            ToolDeferralStrategy::from_setting(Some("stub")),
+            ToolDeferralStrategy::Stub
         );
     }
 
@@ -75,6 +199,7 @@ mod tests {
             Some("true"),
             Some("LOOKUP"),
             Some(" lookup"),
+            Some("stubs"),
         ] {
             assert_eq!(
                 ToolDeferralStrategy::from_setting(value),
@@ -85,8 +210,99 @@ mod tests {
     }
 
     #[test]
-    fn only_lookup_defers_tools() {
+    fn every_deferring_strategy_defers() {
         assert!(!ToolDeferralStrategy::Off.defers_tools());
         assert!(ToolDeferralStrategy::Lookup.defers_tools());
+        assert!(ToolDeferralStrategy::Stub.defers_tools());
+        assert!(!ToolDeferralStrategy::Lookup.uses_stubs());
+        assert!(ToolDeferralStrategy::Stub.uses_stubs());
+    }
+
+    fn real_tool() -> Tool {
+        Tool::new(
+            "nextcloud__nc_calendar_list_events",
+            "List calendar events in a window.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "calendar_id": {"type": "integer"},
+                    "start": {"type": "string"},
+                    "end": {"type": "string"}
+                },
+                "required": ["calendar_id"]
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        )
+    }
+
+    #[test]
+    fn a_stub_keeps_the_name_and_swaps_only_the_schema() {
+        let stub = stub(&real_tool());
+        assert_eq!(stub.name, real_tool().name);
+        assert!(is_stub(&stub));
+        assert!(!is_stub(&real_tool()));
+        assert_eq!(
+            stub.input_schema
+                .get("properties")
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            vec![ARGUMENTS_JSON]
+        );
+        assert!(
+            !serde_json::Value::Object(stub.input_schema.as_ref().clone())
+                .to_string()
+                .contains("calendar_id")
+        );
+    }
+
+    #[test]
+    fn the_envelope_unwraps_to_the_real_arguments() {
+        let mut arguments = rmcp::model::JsonObject::new();
+        arguments.insert(
+            ARGUMENTS_JSON.to_string(),
+            json!("{\"calendar_id\": 21, \"start\": \"2026-12-08\"}"),
+        );
+        assert_eq!(
+            unwrapped_arguments(Some(arguments)),
+            Some(
+                json!({"calendar_id": 21, "start": "2026-12-08"})
+                    .as_object()
+                    .unwrap()
+                    .clone()
+            )
+        );
+    }
+
+    #[test]
+    fn arguments_that_did_not_use_the_envelope_pass_through() {
+        let direct = json!({"calendar_id": 21}).as_object().unwrap().clone();
+        assert_eq!(unwrapped_arguments(Some(direct.clone())), Some(direct));
+
+        // A string that is not an object is left for the tool's own validation.
+        let mut malformed = rmcp::model::JsonObject::new();
+        malformed.insert(ARGUMENTS_JSON.to_string(), json!("not json"));
+        assert_eq!(
+            unwrapped_arguments(Some(malformed.clone())),
+            Some(malformed)
+        );
+
+        let mut empty = rmcp::model::JsonObject::new();
+        empty.insert(ARGUMENTS_JSON.to_string(), json!(""));
+        assert_eq!(
+            unwrapped_arguments(Some(empty)),
+            Some(rmcp::model::JsonObject::new())
+        );
+    }
+
+    #[test]
+    fn the_marker_names_the_tool_whose_schema_was_loaded() {
+        // The transcript records the load by the tool's name, not by payload shape.
+        assert_eq!(SCHEMA_LOADED_FOR, "schema_loaded_for");
+        assert_eq!(STUB_META_KEY, "goose_stub_tool");
     }
 }
