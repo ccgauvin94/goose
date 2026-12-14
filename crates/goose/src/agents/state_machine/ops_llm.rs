@@ -65,6 +65,14 @@ fn prepare_tool_requests(message: &mut Message, advertised_tools: &[rmcp::model:
                     .map(|(name, owner)| (*name, owner.as_deref())),
             ) {
                 tool_call.name = recovered.into();
+            } else if let Some((owner, bare)) =
+                crate::agents::tool_deferral::resolve_across(advertised_tools, &tool_call.name)
+            {
+                // Under `index` no real tool is advertised, so a model that names one
+                // directly — or in the recipe's spelling of it — would be told it is
+                // unavailable. Resolve it against the verbs' tool lists instead: every
+                // later check (permitted, approval, dispatch) then sees the real name.
+                tool_call.name = format!("{owner}__{bare}").into();
             }
         }
 
@@ -78,11 +86,36 @@ fn prepare_tool_requests(message: &mut Message, advertised_tools: &[rmcp::model:
             // A call verb carries the real call in its arguments. Rewrite it here — the one
             // place every model-emitted call passes through — so approval, policy, coercion
             // and dispatch all see the tool the model actually meant, by its own name.
-            if let Some((name, arguments)) =
-                crate::agents::tool_deferral::dispatcher_call(&owner, tool_call.arguments.as_ref())
-            {
-                tool_call.name = name.into();
-                tool_call.arguments = arguments;
+            let known = crate::agents::tool_deferral::dispatcher_tools(tool);
+            let raw = tool_call
+                .arguments
+                .as_ref()
+                .and_then(|arguments| arguments.get("tool"))
+                .and_then(|name| name.as_str())
+                .map(str::to_string);
+            if let Some((name, arguments)) = crate::agents::tool_deferral::dispatcher_call(
+                &owner,
+                tool_call.arguments.as_ref(),
+                &known,
+            ) {
+                let resolved_here = known.iter().any(|bare| format!("{owner}__{bare}") == name);
+                let resolved = if resolved_here {
+                    Some((name, arguments))
+                } else {
+                    // Nothing in this extension matches what the model wrote: it may have
+                    // meant another extension's tool (assistant-state__thread_note →
+                    // notify__thread_note). One unique hit across the verbs wins.
+                    raw.as_deref()
+                        .and_then(|raw| {
+                            crate::agents::tool_deferral::resolve_across(advertised_tools, raw)
+                        })
+                        .map(|(other, bare)| (format!("{other}__{bare}"), arguments.clone()))
+                        .or(Some((name, arguments)))
+                };
+                if let Some((name, arguments)) = resolved {
+                    tool_call.name = name.into();
+                    tool_call.arguments = arguments;
+                }
             }
         } else if crate::agents::tool_deferral::is_stub(tool) {
             // A stand-in's schema is not the tool's: coerce nothing against it, and take
