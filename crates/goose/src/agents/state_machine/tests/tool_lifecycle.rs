@@ -188,6 +188,34 @@ async fn configured_tools_remain_eager_with_deferral() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_call_verb_resolves_the_recipe_spelling_of_a_name() -> Result<()> {
+    let (pipeline, api) = test_pipeline().await?;
+    let pipeline = pipeline.with_index_tools();
+    let verb = "calculator__call";
+    // The tool is `calculator__add`; the prose says `calculator_add`. The verb qualifies
+    // what it is given, so without resolution this becomes `calculator__calculator_add`.
+    api.on("add one")
+        .call(
+            verb,
+            json!({"tool": "calculator_add", "arguments": value(1)}),
+        )
+        .times(1);
+    api.on(r#""input_schema""#)
+        .call(
+            verb,
+            json!({"tool": "calculator_add", "arguments": value(1)}),
+        )
+        .times(1);
+    api.on("result: 1").reply("one");
+
+    let result = pipeline.run(["add one"]).await?;
+
+    result.assert_message(-1, Agent, "one");
+    assert_eq!(pipeline.calculator_total(), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn find_tools_lists_what_an_extension_offers() -> Result<()> {
     let (pipeline, api) = test_pipeline().await?;
     let pipeline = pipeline.with_index_tools();

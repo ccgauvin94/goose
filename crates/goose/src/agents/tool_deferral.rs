@@ -160,9 +160,17 @@ pub(crate) fn dispatcher_schema() -> JsonObject {
     .unwrap_or_default()
 }
 
+/// The extension's bare tool names, carried on the verb's metadata.
+///
+/// The provider never sees this — only name, description and schema are serialised — so the
+/// list costs no tokens. It is what lets a call written in the recipe's spelling
+/// (`google-calendar_get_event`) be resolved to the tool that exists (`get_event`) instead of
+/// being prefixed into a name nobody answers to.
+pub(crate) const DISPATCHER_TOOLS_META_KEY: &str = "goose_index_tools";
+
 /// The call verb for one extension: fixed for the session, ~47 tokens, and the only thing
 /// that extension costs the head no matter how many tools sit behind it.
-pub(crate) fn dispatcher(owner: &str) -> Tool {
+pub(crate) fn dispatcher(owner: &str, tools: &[String]) -> Tool {
     let mut meta = JsonObject::new();
     meta.insert(
         DISPATCHER_META_KEY.to_string(),
@@ -171,6 +179,15 @@ pub(crate) fn dispatcher(owner: &str) -> Tool {
     meta.insert(
         "goose_extension".to_string(),
         Value::String(owner.to_string()),
+    );
+    meta.insert(
+        DISPATCHER_TOOLS_META_KEY.to_string(),
+        Value::Array(
+            tools
+                .iter()
+                .map(|name| Value::String(name.clone()))
+                .collect(),
+        ),
     );
     let mut tool = Tool::new(
         format!("{owner}{DISPATCHER_SUFFIX}"),
@@ -190,26 +207,119 @@ pub(crate) fn dispatcher_owner(tool: &Tool) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The real call a call verb carries: the tool's name, bare or fully qualified, and the
-/// arguments it was given. `None` when the call names nothing.
+/// The bare tool names a call verb can reach.
+pub(crate) fn dispatcher_tools(tool: &Tool) -> Vec<String> {
+    tool.meta
+        .as_ref()
+        .and_then(|meta| meta.0.get(DISPATCHER_TOOLS_META_KEY))
+        .and_then(Value::as_array)
+        .map(|names| {
+            names
+                .iter()
+                .filter_map(|name| name.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn common_prefix(a: &str, b: &str) -> usize {
+    a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count()
+}
+
+fn common_suffix(a: &str, b: &str) -> usize {
+    a.bytes()
+        .rev()
+        .zip(b.bytes().rev())
+        .take_while(|(x, y)| x == y)
+        .count()
+}
+
+/// The bare tool name the model meant, resolved against what the extension actually has.
+///
+/// Small models write the name the recipe prose used (`google-calendar_get_event`, one
+/// underscore) or drop a level (`GetLiveContext` for `homeassistant__GetLiveContext`).
+/// Prefixing those blindly produced `google-calendar__google-calendar_get_event`, which no
+/// tool answers to — 25 such failures in the first two days of `index`. So: exact,
+/// case-insensitive, owner-prefix-stripped, suffix, then a unique nearest.
+pub(crate) fn resolve_tool_name(owner: &str, raw: &str, known: &[String]) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() || known.is_empty() {
+        return None;
+    }
+    if let Some(hit) = known.iter().find(|name| name.eq_ignore_ascii_case(raw)) {
+        return Some(hit.clone());
+    }
+    for prefix in [format!("{owner}__"), format!("{owner}_")] {
+        if let Some(rest) = raw.strip_prefix(&prefix) {
+            if let Some(hit) = known.iter().find(|name| name.eq_ignore_ascii_case(rest)) {
+                return Some(hit.clone());
+            }
+        }
+    }
+    let lower = raw.to_ascii_lowercase();
+    let mut suffix: Vec<&String> = known
+        .iter()
+        .filter(|name| {
+            let name = name.to_ascii_lowercase();
+            name.ends_with(&format!("__{lower}")) || name.ends_with(&lower)
+        })
+        .collect();
+    suffix.sort();
+    suffix.dedup();
+    if suffix.len() == 1 {
+        return Some(suffix[0].clone());
+    }
+    let mut scored: Vec<(usize, &String)> = known
+        .iter()
+        .filter_map(|name| {
+            let candidate = name.to_ascii_lowercase();
+            let shared = common_prefix(&lower, &candidate) + common_suffix(&lower, &candidate);
+            (shared >= 4).then_some((shared, name))
+        })
+        .collect();
+    scored.sort_by_key(|(shared, _)| std::cmp::Reverse(*shared));
+    if let Some((best, hit)) = scored.first() {
+        if scored.iter().filter(|(shared, _)| shared == best).count() == 1 {
+            return Some((*hit).clone());
+        }
+    }
+    None
+}
+
+/// Resolve a name against every verb in the request. Used when the extension the model named
+/// has no such tool: a small model that wrote `assistant-state__thread_note` meant
+/// `notify__thread_note`, and one unique hit across the verbs is worth taking.
+pub(crate) fn resolve_across(tools: &[Tool], raw: &str) -> Option<(String, String)> {
+    let mut hits: Vec<(String, String)> = tools
+        .iter()
+        .filter_map(|tool| {
+            let owner = dispatcher_owner(tool)?;
+            let bare = resolve_tool_name(&owner, raw, &dispatcher_tools(tool))?;
+            Some((owner, bare))
+        })
+        .collect();
+    hits.sort();
+    hits.dedup();
+    (hits.len() == 1).then(|| hits.remove(0))
+}
+
+/// The real call a call verb carries: the tool's name, resolved against the extension's
+/// tools, and the arguments it was given. `None` when the call names nothing.
 pub(crate) fn dispatcher_call(
     owner: &str,
     arguments: Option<&JsonObject>,
+    known: &[String],
 ) -> Option<(String, Option<JsonObject>)> {
     let arguments = arguments?;
-    let name = arguments.get(TOOL_FIELD)?.as_str()?.trim();
-    if name.is_empty() {
+    let raw = arguments.get(TOOL_FIELD)?.as_str()?.trim();
+    if raw.is_empty() {
         return None;
     }
-    let prefix = format!("{owner}__");
-    // The lease qualifies every MCP tool name with its owner, so a bare name from the model
-    // has to be qualified before it can dispatch; a name that already carries the prefix is
-    // taken as it stands.
-    let name = if name.starts_with(&prefix) {
-        name.to_string()
-    } else {
-        format!("{owner}__{name}")
-    };
+    let bare = resolve_tool_name(owner, raw, known).unwrap_or_else(|| {
+        let prefix = format!("{owner}__");
+        raw.strip_prefix(&prefix).unwrap_or(raw).to_string()
+    });
+    let name = format!("{owner}__{bare}");
     let inner = match arguments.get(ARGUMENTS_FIELD) {
         Some(Value::Object(object)) => Some(object.clone()),
         Some(Value::String(text)) => {
@@ -421,6 +531,40 @@ mod tests {
         assert_eq!(
             unwrapped_arguments(Some(empty)),
             Some(rmcp::model::JsonObject::new())
+        );
+    }
+
+    #[test]
+    fn prose_spellings_resolve_to_the_real_names() {
+        use super::resolve_tool_name;
+        let known: Vec<String> = ["get_event", "list_events", "list_calendars"]
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        for raw in [
+            "get_event",
+            "google-calendar_get_event",
+            "google-calendar__get_event",
+        ] {
+            assert_eq!(
+                resolve_tool_name("google-calendar", raw, &known),
+                Some("get_event".to_string()),
+                "{raw} must resolve"
+            );
+        }
+        assert_eq!(
+            resolve_tool_name("google-calendar", "nonsense_xyz", &known),
+            None
+        );
+    }
+
+    #[test]
+    fn a_dropped_level_resolves_too() {
+        use super::resolve_tool_name;
+        let known = vec!["homeassistant__GetLiveContext".to_string()];
+        assert_eq!(
+            resolve_tool_name("hass", "GetLiveContext", &known),
+            Some("homeassistant__GetLiveContext".to_string())
         );
     }
 

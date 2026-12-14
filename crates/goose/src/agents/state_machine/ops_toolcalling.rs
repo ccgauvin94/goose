@@ -313,17 +313,34 @@ impl ExtensionSource<Session, ExtensionConfig> for GooseExtensions {
                 // One call verb per extension. The head then costs O(extensions) instead of
                 // O(tools): a name and an argument bag travel in the verb's arguments, which
                 // no grammar constrains, and `find_tools`/`enable_tools` are how the model
-                // learns what exists. Sorted by owner so the block is byte-stable.
+                // learns what exists. Sorted by owner so the block is byte-stable; each verb
+                // carries its extension's bare tool names in metadata (never sent to the
+                // provider) so a call written in the recipe's spelling still resolves.
                 let mut kept = Vec::new();
-                let mut owners = std::collections::BTreeSet::new();
+                let mut owners: std::collections::BTreeMap<String, Vec<String>> =
+                    Default::default();
                 for tool in tools {
                     if self.deferral.defers(&tool) {
-                        owners.insert(owner_of(&tool));
+                        let owner = owner_of(&tool);
+                        let prefix = format!("{owner}__");
+                        let bare = tool
+                            .name
+                            .strip_prefix(&prefix)
+                            .unwrap_or(tool.name.as_ref())
+                            .to_string();
+                        owners.entry(owner).or_default().push(bare);
                     } else {
                         kept.push(tool);
                     }
                 }
-                kept.extend(owners.into_iter().map(|owner| dispatcher(&owner)));
+                for names in owners.values_mut() {
+                    names.sort();
+                }
+                kept.extend(
+                    owners
+                        .into_iter()
+                        .map(|(owner, names)| dispatcher(&owner, &names)),
+                );
                 kept
             } else if self.deferral.uses_stubs() {
                 tools
