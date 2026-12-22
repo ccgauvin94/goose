@@ -1,5 +1,6 @@
 //! Goose integration for the reusable inference operation.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
@@ -8,11 +9,12 @@ use oi_kit_agent::compaction::CompactionEffect;
 use oi_kit_agent::inference::InferenceEffect;
 pub use oi_kit_agent::inference::InferenceRunner;
 use oi_kit_providers::base::{MessageStream, ModelInfo, Provider};
-use oi_kit_providers::conversation::message::Message;
+use oi_kit_providers::conversation::message::{Message, MessageContent, MessageContentBlock};
 use oi_kit_providers::conversation::token_usage::ProviderUsage;
 use oi_kit_providers::errors::ProviderError;
 use oi_kit_providers::model::ModelConfig;
-use rmcp::model::{ErrorCode, ErrorData};
+use rmcp::model::{CallToolRequestParams, ErrorCode, ErrorData};
+use uuid::Uuid;
 
 use crate::agents::extension_manager::{get_tool_owner, recover_mangled_tool_name};
 use crate::agents::reply_parts::is_tool_visible_to_model;
@@ -146,6 +148,194 @@ fn resolve_call_tool(
     Ok(())
 }
 
+/// Rewrite historical MCP tool calls back into the fixed `call_tool` envelope
+/// for provider replay, so the model always sees wrapper examples instead of
+/// direct names it is not allowed to call. Leaked tool-call text that a
+/// previous engine returned as plain content is stripped so it cannot be
+/// imitated.
+fn rewrite_history_for_wrapper(
+    messages: &[Message],
+    advertised_tools: &[rmcp::model::Tool],
+    available_tools: &[rmcp::model::Tool],
+) -> Vec<Message> {
+    let advertised: HashSet<&str> = advertised_tools
+        .iter()
+        .map(|tool| tool.name.as_ref())
+        .collect();
+    let mut rewritten = Vec::with_capacity(messages.len());
+    for message in messages {
+        let mut message = message.clone();
+        let mut stripped_leaked_text = false;
+        for content in &mut message.content {
+            match content {
+                MessageContent::ToolRequest(request) => {
+                    let Ok(call) = &mut request.tool_call else {
+                        continue;
+                    };
+                    if advertised.contains(call.name.as_ref()) {
+                        continue;
+                    }
+                    let arguments =
+                        serde_json::Value::Object(call.arguments.clone().unwrap_or_default());
+                    let arguments_json =
+                        serde_json::to_string(&arguments).unwrap_or_else(|_| "{}".to_string());
+                    let mut wrapper_arguments = serde_json::Map::new();
+                    wrapper_arguments.insert(
+                        "tool".to_string(),
+                        serde_json::Value::String(call.name.to_string()),
+                    );
+                    wrapper_arguments.insert(
+                        "arguments_json".to_string(),
+                        serde_json::Value::String(arguments_json),
+                    );
+                    call.name = CALL_TOOL_TOOL_NAME.into();
+                    call.arguments = Some(wrapper_arguments);
+                }
+                MessageContent::Text(text) if text.text.contains("[TOOL_CALLS]") => {
+                    let (remainder, calls) =
+                        parse_leaked_tool_calls(&text.text, advertised_tools, available_tools);
+                    if !calls.is_empty() {
+                        text.text = remainder;
+                        stripped_leaked_text = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if stripped_leaked_text {
+            message.content.retain(|content| match content {
+                MessageContent::Text(text) => !text.text.trim().is_empty(),
+                _ => true,
+            });
+            let has_content = message.content.iter().any(|content| match content {
+                MessageContent::Thinking(_) | MessageContent::RedactedThinking(_) => false,
+                MessageContent::Text(text) => !text.text.trim().is_empty(),
+                _ => true,
+            });
+            if !has_content {
+                continue;
+            }
+        }
+        rewritten.push(message);
+    }
+    rewritten
+}
+
+/// Recover a Mistral-style `[TOOL_CALLS]name[ARGS]{json}` envelope that an
+/// engine returned as plain text because the name was not in its offered tool
+/// list. Valid calls become normal tool requests before the message is stored.
+fn parse_leaked_tool_calls(
+    text: &str,
+    advertised_tools: &[rmcp::model::Tool],
+    available_tools: &[rmcp::model::Tool],
+) -> (String, Vec<MessageContentBlock>) {
+    let mut remainder = String::new();
+    let mut calls = Vec::new();
+    let mut rest = text;
+    loop {
+        let Some((before, after_marker)) = rest.split_once("[TOOL_CALLS]") else {
+            remainder.push_str(rest);
+            break;
+        };
+        remainder.push_str(before);
+        let Some((name, json_slice)) = after_marker.split_once("[ARGS]") else {
+            remainder.push_str("[TOOL_CALLS]");
+            remainder.push_str(after_marker);
+            break;
+        };
+        let name = name.trim();
+        let mut stream =
+            serde_json::Deserializer::from_str(json_slice).into_iter::<serde_json::Value>();
+        let Some(Ok(serde_json::Value::Object(arguments))) = stream.next() else {
+            remainder.push_str("[TOOL_CALLS]");
+            remainder.push_str(after_marker);
+            break;
+        };
+        let Some(mut tail) = json_slice.get(stream.byte_offset()..) else {
+            remainder.push_str("[TOOL_CALLS]");
+            remainder.push_str(after_marker);
+            break;
+        };
+        let hidden_mcp_tool = available_tools
+            .iter()
+            .any(|tool| tool.name.as_ref() == name)
+            && !advertised_tools
+                .iter()
+                .any(|tool| tool.name.as_ref() == name);
+        let known = name == CALL_TOOL_TOOL_NAME
+            || hidden_mcp_tool
+            || advertised_tools
+                .iter()
+                .any(|tool| tool.name.as_ref() == name);
+        if !known {
+            remainder.push_str("[TOOL_CALLS]");
+            remainder.push_str(after_marker);
+            break;
+        }
+        let request = if hidden_mcp_tool {
+            let arguments_json = serde_json::to_string(&serde_json::Value::Object(arguments))
+                .unwrap_or_else(|_| "{}".to_string());
+            let mut wrapper_arguments = serde_json::Map::new();
+            wrapper_arguments.insert(
+                "tool".to_string(),
+                serde_json::Value::String(name.to_string()),
+            );
+            wrapper_arguments.insert(
+                "arguments_json".to_string(),
+                serde_json::Value::String(arguments_json),
+            );
+            CallToolRequestParams::new(CALL_TOOL_TOOL_NAME).with_arguments(wrapper_arguments)
+        } else {
+            CallToolRequestParams::new(name.to_string()).with_arguments(arguments)
+        };
+        let id = format!("call_leaked_{}", Uuid::new_v4());
+        calls.push(MessageContentBlock::tool_request(id, Ok(request)));
+        if let Some(after_close) = tail.strip_prefix("[/TOOL_CALLS]") {
+            tail = after_close;
+        }
+        rest = tail;
+    }
+    (remainder, calls)
+}
+
+fn recover_leaked_tool_calls(
+    message: &mut Message,
+    advertised_tools: &[rmcp::model::Tool],
+    available_tools: &[rmcp::model::Tool],
+    wrapper: bool,
+) {
+    if !wrapper
+        || message.role != rmcp::model::Role::Assistant
+        || available_tools.is_empty()
+        || !message
+            .content
+            .iter()
+            .any(|content| matches!(content, MessageContent::Text(text) if text.text.contains("[TOOL_CALLS]")))
+    {
+        return;
+    }
+    let content = std::mem::take(&mut message.content);
+    let mut rebuilt = Vec::with_capacity(content.len());
+    for content in content {
+        match content {
+            MessageContent::Text(text) if text.text.contains("[TOOL_CALLS]") => {
+                let (remainder, calls) =
+                    parse_leaked_tool_calls(&text.text, advertised_tools, available_tools);
+                if calls.is_empty() {
+                    rebuilt.push(MessageContent::Text(text));
+                } else {
+                    if !remainder.trim().is_empty() {
+                        rebuilt.push(MessageContent::text(remainder));
+                    }
+                    rebuilt.extend(calls);
+                }
+            }
+            other => rebuilt.push(other),
+        }
+    }
+    message.content = rebuilt;
+}
+
 fn prepare_tool_requests(
     message: &mut Message,
     advertised_tools: &[rmcp::model::Tool],
@@ -273,7 +463,25 @@ impl Provider for GooseInferenceProvider {
             .chain(toolshim_tools.iter())
             .cloned()
             .collect::<Vec<_>>();
-        let wrapper = self.deferral.is_wrapper();
+        let wrapper = self.deferral.is_wrapper()
+            && !{
+                #[cfg(feature = "code-mode")]
+                {
+                    self.tool_snapshot
+                        .lock()
+                        .expect("tool snapshot unavailable")
+                        .as_ref()
+                        .is_some_and(|snapshot| {
+                            snapshot.is_enabled(
+                                crate::agents::platform_extensions::code_execution::EXTENSION_NAME,
+                            )
+                        })
+                }
+                #[cfg(not(feature = "code-mode"))]
+                {
+                    false
+                }
+            };
         let available_tools: Vec<rmcp::model::Tool> = if wrapper {
             let snapshot = self
                 .tool_snapshot
@@ -292,13 +500,18 @@ impl Provider for GooseInferenceProvider {
         } else {
             Vec::new()
         };
+        let messages_for_provider = if wrapper {
+            rewrite_history_for_wrapper(messages, &advertised_tools, &available_tools)
+        } else {
+            messages.to_vec()
+        };
         let session_id = crate::session_context::current_session_id().unwrap_or_default();
         let stream = crate::agents::reply_parts::stream_response_from_provider(
             self.inner.clone(),
             model_config.clone(),
             &session_id,
             &system_prompt,
-            messages,
+            &messages_for_provider,
             &tools,
             &toolshim_tools,
         )
@@ -306,6 +519,12 @@ impl Provider for GooseInferenceProvider {
         Ok(Box::pin(stream.map(move |result| {
             result.map(|(message, usage)| {
                 let message = message.map(|mut message| {
+                    recover_leaked_tool_calls(
+                        &mut message,
+                        &advertised_tools,
+                        &available_tools,
+                        wrapper,
+                    );
                     prepare_tool_requests(
                         &mut message,
                         &advertised_tools,
@@ -582,5 +801,166 @@ mod canonicalization_tests {
             .expect("rewritten call");
         assert_eq!(call.name.as_ref(), "calculator__add");
         assert_eq!(call.arguments.as_ref().unwrap()["value"], 4);
+    }
+
+    #[test]
+    fn wrapper_history_replays_direct_calls_as_call_tool() {
+        let advertised = vec![
+            rmcp::model::Tool::new(
+                CALL_TOOL_TOOL_NAME,
+                "run a tool",
+                object!({"type": "object"}),
+            ),
+            rmcp::model::Tool::new(
+                ENABLE_TOOLS_TOOL_NAME,
+                "load definitions",
+                object!({"type": "object"}),
+            ),
+        ];
+        let available = vec![rmcp::model::Tool::new(
+            "nextcloud__nc_calendar_update_todo",
+            "update a todo",
+            object!({
+                "type": "object",
+                "properties": { "calendar_name": { "type": "string" } }
+            }),
+        )];
+        let direct = Message::assistant().with_tool_request(
+            "request",
+            Ok(
+                CallToolRequestParams::new("nextcloud__nc_calendar_update_todo")
+                    .with_arguments(object!({"calendar_name": "watch-list"})),
+            ),
+        );
+        let advertised_call = Message::assistant().with_tool_request(
+            "enable",
+            Ok(CallToolRequestParams::new(ENABLE_TOOLS_TOOL_NAME)
+                .with_arguments(object!({"tool_names": ["nextcloud__nc_calendar_update_todo"]}))),
+        );
+
+        let rewritten =
+            rewrite_history_for_wrapper(&[direct, advertised_call], &advertised, &available);
+
+        assert_eq!(rewritten.len(), 2);
+        let call = tool_request(&rewritten[0])
+            .tool_call
+            .as_ref()
+            .expect("valid call");
+        assert_eq!(call.name.as_ref(), CALL_TOOL_TOOL_NAME);
+        let arguments = call.arguments.as_ref().unwrap();
+        assert_eq!(arguments["tool"], "nextcloud__nc_calendar_update_todo");
+        let arguments_json: serde_json::Value =
+            serde_json::from_str(arguments["arguments_json"].as_str().unwrap()).unwrap();
+        assert_eq!(arguments_json["calendar_name"], "watch-list");
+        assert_eq!(
+            tool_name(&rewritten[1]),
+            ENABLE_TOOLS_TOOL_NAME,
+            "advertised wrapper calls keep their names"
+        );
+    }
+
+    #[test]
+    fn wrapper_history_strips_leaked_tool_call_text() {
+        let advertised = vec![rmcp::model::Tool::new(
+            CALL_TOOL_TOOL_NAME,
+            "run a tool",
+            object!({"type": "object"}),
+        )];
+        let available = vec![rmcp::model::Tool::new(
+            "nextcloud__nc_calendar_update_todo",
+            "update a todo",
+            object!({"type": "object"}),
+        )];
+        let with_prose = Message::assistant().with_text(
+            "I'll update it.\n[TOOL_CALLS]nextcloud__nc_calendar_update_todo[ARGS]{\"calendar_name\":\"watch-list\"}",
+        );
+        let only_leak = Message::assistant().with_text(
+            "[TOOL_CALLS]nextcloud__nc_calendar_update_todo[ARGS]{\"calendar_name\":\"watch-list\"}",
+        );
+
+        let rewritten =
+            rewrite_history_for_wrapper(&[with_prose, only_leak], &advertised, &available);
+
+        assert_eq!(rewritten.len(), 1);
+        assert_eq!(rewritten[0].as_concat_text().trim(), "I'll update it.");
+        assert!(!rewritten[0].as_concat_text().contains("[TOOL_CALLS]"));
+    }
+
+    #[test]
+    fn leaked_mistral_tool_call_text_is_recovered_and_resolved() {
+        let advertised = vec![rmcp::model::Tool::new(
+            CALL_TOOL_TOOL_NAME,
+            "run a tool",
+            object!({"type": "object"}),
+        )];
+        let available = vec![rmcp::model::Tool::new(
+            "nextcloud__nc_calendar_update_todo",
+            "update a todo",
+            object!({
+                "type": "object",
+                "properties": { "calendar_name": { "type": "string" } }
+            }),
+        )];
+        let mut message = Message::assistant().with_text(
+            "Updating now.\n[TOOL_CALLS]nextcloud__nc_calendar_update_todo[ARGS]{\"calendar_name\":\"watch-list\"}[/TOOL_CALLS]\nAll set.",
+        );
+
+        recover_leaked_tool_calls(&mut message, &advertised, &available, true);
+
+        assert!(message
+            .content
+            .iter()
+            .any(|content| matches!(content, MessageContent::ToolRequest(_))));
+        assert_eq!(
+            message
+                .content
+                .iter()
+                .filter_map(|content| match content {
+                    MessageContent::Text(text) => Some(text.text.as_str()),
+                    _ => None,
+                })
+                .collect::<String>()
+                .trim(),
+            "Updating now.\n\nAll set."
+        );
+        assert!(!message.as_concat_text().contains("[TOOL_CALLS]"));
+
+        prepare_tool_requests(&mut message, &advertised, &available, true);
+
+        let call = message
+            .content
+            .iter()
+            .find_map(|content| content.as_tool_request())
+            .and_then(|request| request.tool_call.as_ref().ok())
+            .expect("recovered call");
+        assert_eq!(call.name.as_ref(), "nextcloud__nc_calendar_update_todo");
+        assert_eq!(
+            call.arguments.as_ref().unwrap()["calendar_name"],
+            "watch-list"
+        );
+    }
+
+    #[test]
+    fn leaked_text_with_unknown_tool_stays_text() {
+        let advertised = vec![rmcp::model::Tool::new(
+            CALL_TOOL_TOOL_NAME,
+            "run a tool",
+            object!({"type": "object"}),
+        )];
+        let available = vec![rmcp::model::Tool::new(
+            "calculator__add",
+            "add a value",
+            object!({"type": "object"}),
+        )];
+        let original = "[TOOL_CALLS]calculator__missing[ARGS]{\"value\":1}";
+        let mut message = Message::assistant().with_text(original);
+
+        recover_leaked_tool_calls(&mut message, &advertised, &available, true);
+
+        assert_eq!(message.as_concat_text(), original);
+        assert!(!message
+            .content
+            .iter()
+            .any(|content| matches!(content, MessageContent::ToolRequest(_))));
     }
 }

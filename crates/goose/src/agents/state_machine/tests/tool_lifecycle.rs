@@ -243,6 +243,27 @@ async fn wrapper_enable_tools_returns_definitions_in_tail() -> Result<()> {
 }
 
 #[tokio::test]
+async fn wrapper_recovers_leaked_mistral_tool_call_text() -> Result<()> {
+    let (pipeline, api) = test_pipeline().await?;
+    let pipeline = pipeline.with_wrapper_deferral();
+    api.on("add one")
+        .reply(format!("[TOOL_CALLS]{ADD}[ARGS]{{\"value\":1}}"));
+    api.on("result: 1").reply("one");
+
+    let result = pipeline.run(["add one"]).await?;
+
+    assert_eq!(pipeline.calculator_total(), 1);
+    result.assert_message(-2, ToolResponse, "result: 1");
+    result.assert_message(-1, Agent, "one");
+    assert!(result
+        .conversation()
+        .messages()
+        .iter()
+        .all(|message| !message.as_concat_text().contains("[TOOL_CALLS]")));
+    Ok(())
+}
+
+#[tokio::test]
 async fn deferred_tools_follow_the_conversation_lifecycle() -> Result<()> {
     let (pipeline, api) = test_pipeline().await?;
     let pipeline = pipeline.with_deferred_tools();

@@ -60,8 +60,8 @@ fn enable_tools_tool(wrapper: bool) -> Result<Tool> {
     let description = if wrapper {
         "Load the argument schemas of MCP tools listed in the system instructions. It returns \
          their names, descriptions and parameter schemas in the tool result and does not run \
-         them; run a tool with call_tool using its exact name and a JSON object string of its \
-         arguments."
+         them; run a tool only with call_tool using its exact name and a JSON object string of \
+         its arguments."
     } else {
         "Enable MCP tools listed in the system instructions. Call them in your next response."
     };
@@ -74,9 +74,11 @@ fn call_tool_tool() -> Result<Tool> {
         serde_json::from_value(serde_json::to_value(schemars::schema_for!(CallToolParams))?)?;
     Ok(Tool::new(
         CALL_TOOL,
-        "Run an MCP tool by its exact name. Put the tool's arguments in `arguments_json` as a JSON \
-         object string (use \"{}\" when it takes none). If you do not know the tool's argument \
-         schema, call enable_tools first and copy the arguments from its parameters.",
+        "Run an MCP tool by its exact name. This is the only way to run MCP tools: MCP tool \
+         names are arguments to call_tool, never tools you can call directly. Put the tool's \
+         arguments in `arguments_json` as a JSON object string (use \"{}\" when it takes none). \
+         If you do not know the tool's argument schema, call enable_tools first and copy the \
+         arguments from its parameters.",
         schema,
     ))
 }
@@ -325,12 +327,17 @@ impl ExtensionSource<Session, ExtensionConfig> for GooseExtensions {
             let mut names = self.deferral.deferred_names(&snapshot).await;
             names.sort();
             if self.deferral.is_wrapper() {
-                parts.push(("mcp_tools".to_string(), format!(
-                    "MCP tools available through call_tool: {}. Load a definition with enable_tools \
-                     when you need its arguments, then run it with call_tool using the exact tool name \
-                     and a JSON object string in arguments_json. Do not call MCP tool names directly.",
-                    names.join(", ")
-                )));
+                parts.push((
+                    "mcp_tools".to_string(),
+                    format!(
+                        "MCP tools available through call_tool: {}. To run any of these MCP tools \
+                     you must call the call_tool tool with the exact tool name and a JSON \
+                     object string in arguments_json. Never call an MCP tool directly and \
+                     never write a tool call as plain text. Call enable_tools with a tool name \
+                     first when you need its argument schema.",
+                        names.join(", ")
+                    ),
+                ));
             } else {
                 parts.push(("mcp_tools".to_string(), format!(
                     "MCP tools available to enable: {}. Call enable_tools with exact tool_names before using them. \
@@ -472,7 +479,7 @@ impl ToolDeferralOperation {
                 .collect();
             return CallToolResult::structured(serde_json::json!({
                 "tools": entries,
-                "note": "Run these with call_tool: {\"tool\": \"<exact name>\", \"arguments_json\": \"<JSON object string>\"}. enable_tools returns definitions only and does not run a tool."
+                "note": "Run these only with call_tool: {\"tool\": \"<exact name>\", \"arguments_json\": \"<JSON object string>\"}. Never call the tool name directly. enable_tools returns definitions only and does not run a tool."
             }));
         }
         CallToolResult::structured(serde_json::json!({"enabled": params.tool_names}))
