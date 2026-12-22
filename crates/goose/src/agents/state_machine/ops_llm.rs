@@ -27,7 +27,7 @@ const ENABLE_TOOLS_TOOL_NAME: &str = "enable_tools";
 struct CallToolParams {
     tool: String,
     #[serde(default)]
-    arguments_json: String,
+    arguments_json: serde_json::Value,
 }
 
 pub(super) use oi_kit_agent::inference::chat_span;
@@ -77,24 +77,38 @@ fn parse_call_tool_arguments(
     if tool.is_empty() {
         return Err("call_tool requires a non-empty `tool` name".to_string());
     }
-    let raw_arguments = params.arguments_json.trim();
-    let arguments =
-        if raw_arguments.is_empty() {
-            serde_json::Map::new()
-        } else {
-            match serde_json::from_str::<serde_json::Value>(raw_arguments) {
-                Ok(serde_json::Value::Object(map)) => map,
-                Ok(_) => return Err(
-                    "call_tool `arguments_json` must be a JSON object string (for example \"{}\")"
-                        .to_string(),
-                ),
-                Err(error) => {
-                    return Err(format!(
-                        "call_tool `arguments_json` is not valid JSON: {error}"
-                    ))
+    let raw_arguments = params.arguments_json;
+    let arguments = match raw_arguments {
+        serde_json::Value::Null => serde_json::Map::new(),
+        serde_json::Value::Object(map) => map,
+        serde_json::Value::String(raw) => {
+            let raw = raw.trim();
+            if raw.is_empty() {
+                serde_json::Map::new()
+            } else {
+                match serde_json::from_str::<serde_json::Value>(raw) {
+                    Ok(serde_json::Value::Object(map)) => map,
+                    Ok(_) => {
+                        return Err(
+                            "call_tool `arguments_json` must be a JSON object string (for example \"{}\")"
+                                .to_string(),
+                        )
+                    }
+                    Err(error) => {
+                        return Err(format!(
+                            "call_tool `arguments_json` is not valid JSON: {error}"
+                        ))
+                    }
                 }
             }
-        };
+        }
+        _ => {
+            return Err(
+                "call_tool `arguments_json` must be a JSON object or a JSON object string (for example \"{}\")"
+                    .to_string(),
+            )
+        }
+    };
     Ok((tool, arguments))
 }
 
@@ -533,5 +547,40 @@ mod canonicalization_tests {
         prepare_tool_requests(&mut message, &advertised, &available, true);
 
         assert!(tool_request(&message).tool_call.is_err());
+    }
+
+    #[test]
+    fn call_tool_wrapper_accepts_arguments_as_an_object_too() {
+        let advertised = vec![rmcp::model::Tool::new(
+            CALL_TOOL_TOOL_NAME,
+            "run a tool",
+            object!({"type": "object"}),
+        )];
+        let available = vec![rmcp::model::Tool::new(
+            "calculator__add",
+            "add a value",
+            object!({
+                "type": "object",
+                "properties": { "value": { "type": "integer" } }
+            }),
+        )];
+        let mut message = Message::assistant().with_tool_request(
+            "request",
+            Ok(
+                CallToolRequestParams::new("call_tool").with_arguments(object!({
+                    "tool": "calculator__add",
+                    "arguments_json": { "value": 4 }
+                })),
+            ),
+        );
+
+        prepare_tool_requests(&mut message, &advertised, &available, true);
+
+        let call = tool_request(&message)
+            .tool_call
+            .as_ref()
+            .expect("rewritten call");
+        assert_eq!(call.name.as_ref(), "calculator__add");
+        assert_eq!(call.arguments.as_ref().unwrap()["value"], 4);
     }
 }
