@@ -1,14 +1,11 @@
 use std::path::Path;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::task::{Context as TaskContext, Poll};
 
-use futures::{FutureExt, Stream};
+use futures::FutureExt;
 use rmcp::model::{CallToolRequestParams, ErrorCode, ErrorData, MetaObject, Tool};
 use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
-use crate::action_required_manager::ActionRequiredManager;
 use crate::agents::extension::{ExtensionConfig, ExtensionInfo};
 use crate::agents::extension_manager::{get_tool_owner, recover_mangled_tool_name};
 use crate::agents::extension_manager::{CallRequest, ExtensionLoadResult};
@@ -18,56 +15,6 @@ use crate::agents::platform_extensions::PLATFORM_EXTENSIONS;
 use crate::agents::tool_execution::{ToolCallContext, ToolCallNotificationEmitter, ToolCallResult};
 use crate::agents::StateMachineServices;
 use crate::config::extensions::name_to_key;
-use crate::conversation::message::Message;
-
-/// A platform tool's action-required messages (e.g. an elicitation form). Mirrors
-/// the MCP lease's stream: unregisters the (session, tool-call) sender on drop.
-struct PlatformActionRequiredStream {
-    inner: tokio_stream::wrappers::ReceiverStream<Message>,
-    manager: Arc<ActionRequiredManager>,
-    session_id: String,
-    tool_call_request_id: String,
-}
-
-impl PlatformActionRequiredStream {
-    fn new(
-        receiver: tokio::sync::mpsc::Receiver<Message>,
-        manager: Arc<ActionRequiredManager>,
-        session_id: String,
-        tool_call_request_id: String,
-    ) -> Self {
-        Self {
-            inner: tokio_stream::wrappers::ReceiverStream::new(receiver),
-            manager,
-            session_id,
-            tool_call_request_id,
-        }
-    }
-}
-
-impl Stream for PlatformActionRequiredStream {
-    type Item = Message;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
-        Pin::new(&mut self.inner).poll_next(cx)
-    }
-}
-
-impl Drop for PlatformActionRequiredStream {
-    fn drop(&mut self) {
-        let manager = self.manager.clone();
-        let session_id = self.session_id.clone();
-        let tool_call_request_id = self.tool_call_request_id.clone();
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        handle.spawn(async move {
-            manager
-                .unregister_action_required_stream(&session_id, &tool_call_request_id)
-                .await;
-        });
-    }
-}
 
 #[derive(Clone)]
 pub(crate) struct PlatformEntry {
@@ -295,18 +242,14 @@ impl ToolSnapshot {
                 catalog.iter().find(|item| item.tool.name.as_ref() == name)
             });
         let result = match item {
-            Some(item) => {
-                self.platform
-                    .call(
-                        item,
-                        tool_call,
-                        request,
-                        cancellation_token,
-                        Arc::new(self.clone()),
-                        Arc::clone(services),
-                    )
-                    .await
-            }
+            Some(item) => self.platform.call(
+                item,
+                tool_call,
+                request,
+                cancellation_token,
+                Arc::new(self.clone()),
+                Arc::clone(services),
+            ),
             None => {
                 self.mcp
                     .call(tool_call, request, cancellation_token)
@@ -553,7 +496,7 @@ impl PlatformTools {
         infos
     }
 
-    async fn call(
+    fn call(
         &self,
         item: &PlatformTool,
         tool_call: CallToolRequestParams,
@@ -564,42 +507,15 @@ impl PlatformTools {
     ) -> ToolCallResult {
         let client = Arc::clone(&self.entries[item.entry].client);
         let (sender, receiver) = tokio::sync::mpsc::channel(32);
-        let CallRequest {
-            tool_call_id,
-            notification_emitter,
-            container,
-        } = request;
-        let emitter =
-            notification_emitter.unwrap_or_else(|| ToolCallNotificationEmitter::new(sender));
-        // Platform tools can raise action-required requests too (ask_user's form
-        // elicitation): register the same per-call stream the MCP lease does so
-        // ActionRequiredManager can deliver them and ToolCallBatch can emit them.
-        let action_required = services.session_manager.action_required();
-        let action_required_stream = match tool_call_id.as_deref() {
-            Some(id)
-                if !action_required
-                    .has_action_required_stream(&self.session_id, id)
-                    .await =>
-            {
-                let receiver = action_required
-                    .register_action_required_stream(self.session_id.clone(), id.to_string())
-                    .await;
-                Some(Box::new(PlatformActionRequiredStream::new(
-                    receiver,
-                    action_required,
-                    self.session_id.clone(),
-                    id.to_string(),
-                ))
-                    as Box<dyn Stream<Item = Message> + Send + Unpin>)
-            }
-            _ => None,
-        };
+        let emitter = request
+            .notification_emitter
+            .unwrap_or_else(|| ToolCallNotificationEmitter::new(sender));
         let context = ToolCallContext::new(
             self.session_id.clone(),
             self.working_dir.clone(),
-            tool_call_id,
+            request.tool_call_id,
         )
-        .with_container(container)
+        .with_container(request.container)
         .with_tool_snapshot(snapshot)
         .with_services(services)
         .with_notification_emitter(emitter);
@@ -627,7 +543,7 @@ impl PlatformTools {
             notification_stream: Some(Box::new(tokio_stream::wrappers::ReceiverStream::new(
                 receiver,
             ))),
-            action_required_stream,
+            action_required_stream: None,
         }
     }
 
@@ -640,26 +556,21 @@ impl PlatformTools {
         services: &Arc<StateMachineServices>,
     ) -> Vec<(crate::conversation::message::ToolRequest, ToolCallResult)> {
         let catalog = snapshot.platform_catalog().await;
-        let mut calls = Vec::new();
-        for request in requests {
-            let Some(call) = request.tool_call.as_ref().ok().cloned() else {
-                continue;
-            };
-            let Some(item) = catalog.iter().find(|item| item.tool.name == call.name) else {
-                continue;
-            };
-            let result = self
-                .call(
+        requests
+            .into_iter()
+            .filter_map(|request| {
+                let call = request.tool_call.as_ref().ok()?;
+                let item = catalog.iter().find(|item| item.tool.name == call.name)?;
+                let result = self.call(
                     item,
-                    call,
+                    call.clone(),
                     CallRequest::new(request.id.clone()).with_container(session.container.clone()),
                     cancellation.clone(),
                     snapshot.clone(),
                     Arc::clone(services),
-                )
-                .await;
-            calls.push((request, services.applying_mutation(result, &session.id)));
-        }
-        calls
+                );
+                Some((request, services.applying_mutation(result, &session.id)))
+            })
+            .collect()
     }
 }

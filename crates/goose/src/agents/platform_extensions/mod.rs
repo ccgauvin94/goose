@@ -5,7 +5,6 @@ pub use registry::PlatformExtensions;
 pub mod analyze;
 #[cfg(feature = "platform-apps")]
 pub mod apps;
-pub mod ask_user;
 #[cfg(feature = "chat-recall")]
 pub mod chatrecall;
 #[cfg(feature = "code-mode")]
@@ -65,19 +64,6 @@ pub static PLATFORM_EXTENSIONS: Lazy<HashMap<&'static str, PlatformExtensionDef>
                 unprefixed_tools: false,
                 hidden: false,
                 client_factory: |ctx| Some(Box::new(todo::TodoClient::new(ctx).unwrap())),
-            },
-        );
-
-        map.insert(
-            ask_user::EXTENSION_NAME,
-            PlatformExtensionDef {
-                name: ask_user::EXTENSION_NAME,
-                display_name: "Ask User",
-                description: "Ask the user a clarifying question with selectable options",
-                default_enabled: true,
-                unprefixed_tools: true,
-                hidden: false,
-                client_factory: |ctx| Some(Box::new(ask_user::AskUserClient::new(ctx).unwrap())),
             },
         );
 
