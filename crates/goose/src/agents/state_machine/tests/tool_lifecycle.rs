@@ -188,59 +188,57 @@ async fn configured_tools_remain_eager_with_deferral() -> Result<()> {
 }
 
 #[tokio::test]
-async fn provider_deferral_leaves_every_tool_to_the_provider() -> Result<()> {
+async fn wrapper_deferral_hides_tools_behind_call_tool() -> Result<()> {
     let (pipeline, api) = test_pipeline().await?;
-    let pipeline = pipeline.with_provider_deferral().record_model_configs();
-    api.on("add one").call(ADD, value(1));
+    let pipeline = pipeline.with_wrapper_deferral();
+    api.on("add one").call(
+        "call_tool",
+        json!({"tool": ADD, "arguments_json": r#"{"value":1}"#}),
+    );
     api.on("result: 1").reply("one");
 
-    pipeline.run(["add one"]).await?;
+    let result = pipeline.run(["add one"]).await?;
 
     let calls = api.calls();
-    // The provider's search tool publishes discovery, so goose filters nothing
-    // and adds no `enable_tools`.
-    assert!(calls[0].advertises_tool(ADD));
-    assert!(calls[0].advertises_tool(DIVIDE));
-    assert!(!calls[0].advertises_tool("enable_tools"));
-    assert!(!calls[0].system_contains("MCP tools available to enable"));
-    // goose still names what it withheld: the provider's search tool cannot
-    assert!(calls[0].system_contains("Tools whose definitions are not loaded"));
+    assert!(calls[0].advertises_tool("call_tool"));
+    assert!(calls[0].advertises_tool("enable_tools"));
+    assert!(!calls[0].advertises_tool(ADD));
+    assert!(!calls[0].advertises_tool(DIVIDE));
+    assert!(calls[0].system_contains("MCP tools available through call_tool"));
     assert!(calls[0].system_contains(ADD));
     // app-only tools are still not model-visible
     assert!(!calls[0].advertises_tool(APP_ONLY));
-
-    let params = pipeline.recorded_request_params();
-    let params = params[0]
-        .as_ref()
-        .expect("provider-native deferral must stamp the request");
-    assert_eq!(
-        params["tool_search"],
-        serde_json::json!("tool_search_tool_regex_20251119")
-    );
-    let deferred = params["defer_tool_schemas"]
-        .as_array()
-        .expect("deferred tool names");
-    assert!(deferred.iter().any(|name| name == ADD));
-    assert!(!deferred.iter().any(|name| name == APP_ONLY));
+    assert_eq!(pipeline.calculator_total(), 1);
+    result.assert_message(-2, ToolResponse, "result: 1");
+    result.assert_message(-1, Agent, "one");
+    let conversation = result.conversation();
+    assert!(conversation.messages().iter().any(|message| {
+        message.content.iter().any(|content| {
+            content
+                .as_tool_request()
+                .and_then(|request| request.tool_call.as_ref().ok())
+                .is_some_and(|call| call.name.as_ref() == ADD)
+        })
+    }));
     Ok(())
 }
 
 #[tokio::test]
-async fn lookup_deferral_stamps_nothing_for_the_provider() -> Result<()> {
+async fn wrapper_enable_tools_returns_definitions_in_tail() -> Result<()> {
     let (pipeline, api) = test_pipeline().await?;
-    let pipeline = pipeline.with_deferred_tools().record_model_configs();
-    api.on("hello").reply("hi there!");
+    let pipeline = pipeline.with_wrapper_deferral();
+    api.on("show the schema")
+        .call("enable_tools", json!({"tool_names": [ADD]}));
+    api.on("definitions only").reply("seen");
 
-    pipeline.run(["hello"]).await?;
+    let result = pipeline.run(["show the schema"]).await?;
 
-    let params = pipeline.recorded_request_params();
-    let stamped = params[0].as_ref();
-    assert!(
-        stamped.is_none_or(|params| {
-            !params.contains_key("defer_tool_schemas") && !params.contains_key("tool_search")
-        }),
-        "lookup deferral must not stamp provider-native deferral: {params:?}"
-    );
+    let calls = api.calls();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0].advertises_tool("enable_tools"));
+    assert!(!calls[0].advertises_tool(ADD));
+    assert!(calls[1].system_contains("MCP tools available through call_tool"));
+    result.assert_message(-1, Agent, "seen");
     Ok(())
 }
 

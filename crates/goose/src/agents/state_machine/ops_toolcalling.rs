@@ -19,9 +19,7 @@ use crate::agents::state_machine::{
     applied, messages_since_kickoff, not_applicable, Emitter, GooseEffect, Operation,
     OperationResult,
 };
-use crate::agents::tool_deferral::{
-    called_without_discovery, deferred_tool_names, ToolDeferralStrategy,
-};
+use crate::agents::tool_deferral::{deferred_tool_names, ToolDeferralStrategy};
 use crate::agents::tool_execution::ToolCallResult;
 use crate::agents::tool_snapshot::ToolSnapshot;
 use crate::agents::AgentEvent;
@@ -36,23 +34,51 @@ use std::sync::{Arc, Mutex as StdMutex};
 use tracing_futures::Instrument;
 
 const ENABLE_TOOLS: &str = "enable_tools";
+const CALL_TOOL: &str = "call_tool";
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct EnableToolsParams {
-    /// Exact MCP tool names to make available on the next response.
+    /// Exact MCP tool names to load definitions for.
     tool_names: Vec<String>,
 }
 
-fn enable_tools_tool() -> Result<Tool> {
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct CallToolParams {
+    /// Exact MCP tool name from the system instructions.
+    #[allow(dead_code)] // read by serde/schema generation, not by this module
+    tool: String,
+    /// The tool's arguments as a JSON object string; use "{}" for no arguments.
+    #[allow(dead_code)]
+    #[serde(default)]
+    arguments_json: String,
+}
+
+fn enable_tools_tool(wrapper: bool) -> Result<Tool> {
     let schema: rmcp::model::JsonObject = serde_json::from_value(serde_json::to_value(
         schemars::schema_for!(EnableToolsParams),
     )?)?;
+    let description = if wrapper {
+        "Load the argument schemas of MCP tools listed in the system instructions. It returns \
+         their names, descriptions and parameter schemas in the tool result and does not run \
+         them; run a tool with call_tool using its exact name and a JSON object string of its \
+         arguments."
+    } else {
+        "Enable MCP tools listed in the system instructions. Call them in your next response."
+    };
+    Ok(Tool::new(ENABLE_TOOLS, description, schema)
+        .annotate(ToolAnnotations::new().read_only(true)))
+}
+
+fn call_tool_tool() -> Result<Tool> {
+    let schema: rmcp::model::JsonObject =
+        serde_json::from_value(serde_json::to_value(schemars::schema_for!(CallToolParams))?)?;
     Ok(Tool::new(
-        ENABLE_TOOLS,
-        "Enable MCP tools listed in the system instructions. Call them in your next response.",
+        CALL_TOOL,
+        "Run an MCP tool by its exact name. Put the tool's arguments in `arguments_json` as a JSON \
+         object string (use \"{}\" when it takes none). If you do not know the tool's argument \
+         schema, call enable_tools first and copy the arguments from its parameters.",
         schema,
-    )
-    .annotate(ToolAnnotations::new().read_only(true)))
+    ))
 }
 
 fn enabled_tools(conversation: &Conversation) -> HashSet<String> {
@@ -229,23 +255,43 @@ impl ExtensionSource<Session, ExtensionConfig> for GooseExtensions {
             .into_iter()
             .filter(|tool| !platform_names.contains(tool.name.as_ref()))
             .collect();
-        if self.deferral.applies(&snapshot) && !self.deferral.is_provider_native() {
-            let keep_loaded = called_without_discovery(session.conversation.as_ref());
+        if self.deferral.applies(&snapshot) {
             let deferred: HashSet<_> =
-                deferred_tool_names(&snapshot, &self.deferral.always_load_tools, &keep_loaded)
+                deferred_tool_names(&snapshot, &self.deferral.always_load_tools)
                     .await
                     .into_iter()
                     .collect();
-            let enabled = session
-                .conversation
-                .as_ref()
-                .map(enabled_tools)
-                .unwrap_or_default();
-            tools.retain(|tool| {
-                !deferred.contains(tool.name.as_ref()) || enabled.contains(tool.name.as_ref())
-            });
+            if self.deferral.is_wrapper() {
+                tools.retain(|tool| !deferred.contains(tool.name.as_ref()));
+            } else {
+                let enabled = session
+                    .conversation
+                    .as_ref()
+                    .map(enabled_tools)
+                    .unwrap_or_default();
+                tools.retain(|tool| {
+                    !deferred.contains(tool.name.as_ref()) || enabled.contains(tool.name.as_ref())
+                });
+            }
         }
         Ok(tools)
+    }
+
+    async fn execution_tools(&self, session: &Session, lease: &McpLease) -> Result<Vec<Tool>> {
+        let snapshot = self.snapshot(session).await?;
+        let platform_names: HashSet<_> = snapshot
+            .platform_tools()
+            .await
+            .into_iter()
+            .map(|tool| tool.name.to_string())
+            .collect();
+        Ok(lease
+            .tools()
+            .await
+            .into_iter()
+            .filter(|tool| !platform_names.contains(tool.name.as_ref()))
+            .filter(is_tool_visible_to_model)
+            .collect())
     }
 
     fn decorate(
@@ -276,16 +322,13 @@ impl ExtensionSource<Session, ExtensionConfig> for GooseExtensions {
         let defers = self.deferral.applies(&snapshot);
         let mut parts = extension_prompt_parts(&extensions, defers);
         if defers {
-            let mut names = self
-                .deferral
-                .deferred_names(&snapshot, session.conversation.as_ref())
-                .await;
+            let mut names = self.deferral.deferred_names(&snapshot).await;
             names.sort();
-            if self.deferral.is_provider_native() {
-                parts.push(("tool_search".to_string(), format!(
-                    "Tools whose definitions are not loaded: {}. They exist and are callable: find one with the tool \
-                     search tool before using it (its pattern is a case-insensitive regular expression matched against \
-                     tool names, descriptions and arguments).",
+            if self.deferral.is_wrapper() {
+                parts.push(("mcp_tools".to_string(), format!(
+                    "MCP tools available through call_tool: {}. Load a definition with enable_tools \
+                     when you need its arguments, then run it with call_tool using the exact tool name \
+                     and a JSON object string in arguments_json. Do not call MCP tool names directly.",
                     names.join(", ")
                 )));
             } else {
@@ -322,8 +365,8 @@ pub(super) fn traced(
 }
 
 /// Whether MCP tools are listed in the prompt instead of advertised, until
-/// the model enables them with `enable_tools`, or withheld for the provider's
-/// native tool search.
+/// the model enables them with `enable_tools`, or hidden behind the fixed
+/// `call_tool` envelope.
 pub struct ToolDeferral {
     strategy: ToolDeferralStrategy,
     always_load_tools: HashSet<String>,
@@ -341,8 +384,12 @@ impl ToolDeferral {
         self.strategy.defers_tools()
     }
 
-    fn is_provider_native(&self) -> bool {
-        self.strategy.is_provider_native()
+    fn is_wrapper(&self) -> bool {
+        self.strategy.is_wrapper()
+    }
+
+    fn strategy(&self) -> ToolDeferralStrategy {
+        self.strategy
     }
 
     fn applies(&self, tools: &ToolSnapshot) -> bool {
@@ -354,13 +401,8 @@ impl ToolDeferral {
         self.defers_tools()
     }
 
-    async fn deferred_names(
-        &self,
-        snapshot: &ToolSnapshot,
-        conversation: Option<&Conversation>,
-    ) -> Vec<String> {
-        let keep_loaded = called_without_discovery(conversation);
-        let mut names = deferred_tool_names(snapshot, &self.always_load_tools, &keep_loaded).await;
+    async fn deferred_names(&self, snapshot: &ToolSnapshot) -> Vec<String> {
+        let mut names = deferred_tool_names(snapshot, &self.always_load_tools).await;
         names.sort();
         names
     }
@@ -411,6 +453,28 @@ impl ToolDeferralOperation {
                 "Unknown MCP tool: {name}"
             ))]);
         }
+        if self.deferral.is_wrapper() {
+            let entries: Vec<_> = params
+                .tool_names
+                .iter()
+                .filter_map(|name| {
+                    tools
+                        .iter()
+                        .find(|tool| tool.name == name.as_str())
+                        .map(|tool| {
+                            serde_json::json!({
+                                "name": tool.name,
+                                "description": tool.description,
+                                "parameters": tool.input_schema,
+                            })
+                        })
+                })
+                .collect();
+            return CallToolResult::structured(serde_json::json!({
+                "tools": entries,
+                "note": "Run these with call_tool: {\"tool\": \"<exact name>\", \"arguments_json\": \"<JSON object string>\"}. enable_tools returns definitions only and does not run a tool."
+            }));
+        }
         CallToolResult::structured(serde_json::json!({"enabled": params.tool_names}))
     }
 }
@@ -423,13 +487,17 @@ impl Operation<Session, GooseEffect> for ToolDeferralOperation {
 
     async fn inference_tools(&self, session: &Session) -> Result<Vec<Tool>> {
         let snapshot = ToolSnapshot::for_session(&self.tools, &self.services, &session.id).await?;
-        Ok(
-            if self.deferral.applies(&snapshot) && !self.deferral.is_provider_native() {
-                vec![enable_tools_tool()?]
-            } else {
-                Vec::new()
-            },
-        )
+        Ok(if self.deferral.applies(&snapshot) {
+            match self.deferral.strategy() {
+                ToolDeferralStrategy::Wrapper => {
+                    vec![call_tool_tool()?, enable_tools_tool(true)?]
+                }
+                ToolDeferralStrategy::Lookup => vec![enable_tools_tool(false)?],
+                ToolDeferralStrategy::Off => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        })
     }
 
     async fn run(
@@ -457,9 +525,7 @@ impl Operation<Session, GooseEffect> for ToolDeferralOperation {
             .lock()
             .expect("tool snapshot unavailable")
             .clone();
-        let Some(tools) = tools
-            .filter(|tools| self.deferral.applies(tools) && !self.deferral.is_provider_native())
-        else {
+        let Some(tools) = tools.filter(|tools| self.deferral.applies(tools)) else {
             return not_applicable();
         };
         let mut response = Message::user();

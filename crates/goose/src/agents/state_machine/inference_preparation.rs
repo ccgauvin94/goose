@@ -1,8 +1,6 @@
 //! Goose-specific inference request preparation.
 
-use crate::agents::tool_deferral::{
-    called_without_discovery, deferred_tool_names, ToolDeferralStrategy,
-};
+use crate::agents::tool_deferral::{deferred_tool_names, ToolDeferralStrategy};
 use crate::agents::tool_snapshot::ToolSnapshot;
 use crate::agents::PromptManager;
 use crate::agents::StateMachineServices;
@@ -86,34 +84,27 @@ impl InferenceRequestPreparer<Session> for GooseInferenceRequestPreparer<'_> {
         .filter(|event| Some(event.as_concat_text()) != last)
         .into_iter()
         .collect();
+        let permitted_tools = if self.deferral.is_wrapper() && !code_execution_mode {
+            let snapshot = self
+                .tool_snapshot
+                .lock()
+                .expect("tool snapshot unavailable")
+                .clone();
+            match snapshot {
+                Some(snapshot) => {
+                    let names = deferred_tool_names(&snapshot, &self.always_load_tools).await;
+                    (!names.is_empty()).then_some(names)
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
         Ok(PreparedInferenceRequest {
             system_prompt,
             tools,
             additional_messages,
-            deferred_tools: self.deferred_tools(conversation, code_execution_mode).await,
+            permitted_tools,
         })
-    }
-}
-
-impl GooseInferenceRequestPreparer<'_> {
-    /// The schemas the provider, rather than goose, will let the model discover.
-    /// Only a provider-native strategy defers anything: `lookup` withholds the
-    /// schemas from the request by dropping them from the tool list.
-    async fn deferred_tools(
-        &self,
-        conversation: &Conversation,
-        code_execution_mode: bool,
-    ) -> Option<Vec<String>> {
-        if !self.deferral.is_provider_native() || code_execution_mode {
-            return None;
-        }
-        let snapshot = self
-            .tool_snapshot
-            .lock()
-            .expect("tool snapshot unavailable")
-            .clone()?;
-        let keep_loaded = called_without_discovery(Some(conversation));
-        let names = deferred_tool_names(&snapshot, &self.always_load_tools, &keep_loaded).await;
-        (!names.is_empty()).then_some(names)
     }
 }

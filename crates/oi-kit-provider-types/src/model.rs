@@ -35,8 +35,6 @@ pub fn is_goose_internal_request_param(key: &str) -> bool {
             | "emit_clear_thinking"
             | "preserve_thinking_context"
             | "preserve_unsigned_thinking"
-            | "defer_tool_schemas"
-            | "tool_search"
     )
 }
 

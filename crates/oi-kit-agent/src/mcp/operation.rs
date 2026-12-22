@@ -40,6 +40,14 @@ pub trait ExtensionSource<S: Sync, C: ExtensionSpec>: Send + Sync {
         Ok(lease.tools().await)
     }
 
+    /// The lease tools that may be executed, even if `tools` withheld them
+    /// from the model's tool list. The default is the advertised set; deferral
+    /// strategies with a fixed call envelope override this so a rewritten call
+    /// can still be dispatched.
+    async fn execution_tools(&self, session: &S, lease: &ExtensionLease<C>) -> Result<Vec<Tool>> {
+        self.tools(session, lease).await
+    }
+
     /// Whether a pending call may run. `messages` are the turn's messages.
     fn accepts(&self, _messages: &[Message], _request: &ToolRequest) -> bool {
         true
@@ -177,7 +185,7 @@ where
         let Some(lease) = self.source.advertised(session, conversation).await? else {
             return not_applicable();
         };
-        let tools = self.source.tools(session, &lease).await?;
+        let tools = self.source.execution_tools(session, &lease).await?;
         let owned: Vec<_> = requests
             .into_iter()
             .filter_map(|request| owned_call(&request, &tools).map(|call| (request, call)))

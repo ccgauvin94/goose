@@ -442,7 +442,6 @@ fn message_to_markdown_for_audience(
             MessageContent::Error(error) => {
                 md.push_str(&format!("**Error**: {}\n\n", error.message));
             }
-            MessageContent::ProviderNative(_) => {}
             MessageContent::SystemNotification(notification) => {
                 md.push_str(&format!("*{}*\n\n", notification.msg));
             }

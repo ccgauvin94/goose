@@ -286,8 +286,7 @@ fn format_messages(
                 MessageContentBlock::SystemNotification(_)
                 | MessageContentBlock::Error(_)
                 | MessageContentBlock::ToolConfirmationRequest(_)
-                | MessageContentBlock::ActionRequired(_)
-                | MessageContentBlock::ProviderNative(_) => {}
+                | MessageContentBlock::ActionRequired(_) => {}
             }
         }
 

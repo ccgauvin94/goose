@@ -27,7 +27,6 @@ fn is_hidden_note(message: &Message) -> bool {
 pub fn is_answer_content(content: &MessageContent) -> bool {
     match content {
         MessageContent::Thinking(_) | MessageContent::RedactedThinking(_) => false,
-        MessageContent::ProviderNative(_) => false,
         MessageContent::Text(text) => !text.text.trim().is_empty(),
         MessageContent::Image(image) => !image.data.is_empty(),
         MessageContent::SystemNotification(notification) => !notification.msg.is_empty(),

@@ -1,6 +1,6 @@
 //! Goose integration for the reusable inference operation.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -12,19 +12,43 @@ use oi_kit_providers::conversation::message::Message;
 use oi_kit_providers::conversation::token_usage::ProviderUsage;
 use oi_kit_providers::errors::ProviderError;
 use oi_kit_providers::model::ModelConfig;
+use rmcp::model::{ErrorCode, ErrorData};
 
 use crate::agents::extension_manager::{get_tool_owner, recover_mangled_tool_name};
+use crate::agents::reply_parts::is_tool_visible_to_model;
 use crate::agents::state_machine::GooseEffect;
+use crate::agents::tool_deferral::ToolDeferralStrategy;
+use crate::agents::tool_snapshot::ToolSnapshot;
+
+pub(super) const CALL_TOOL_TOOL_NAME: &str = "call_tool";
+const ENABLE_TOOLS_TOOL_NAME: &str = "enable_tools";
+
+#[derive(serde::Deserialize)]
+struct CallToolParams {
+    tool: String,
+    #[serde(default)]
+    arguments_json: String,
+}
 
 pub(super) use oi_kit_agent::inference::chat_span;
 
 pub struct GooseInferenceProvider {
     inner: Arc<dyn Provider>,
+    tool_snapshot: Arc<StdMutex<Option<Arc<ToolSnapshot>>>>,
+    deferral: ToolDeferralStrategy,
 }
 
 impl GooseInferenceProvider {
-    pub fn new(inner: Arc<dyn Provider>) -> Self {
-        Self { inner }
+    pub fn new(
+        inner: Arc<dyn Provider>,
+        tool_snapshot: Arc<StdMutex<Option<Arc<ToolSnapshot>>>>,
+        deferral: ToolDeferralStrategy,
+    ) -> Self {
+        Self {
+            inner,
+            tool_snapshot,
+            deferral,
+        }
     }
 }
 
@@ -40,8 +64,85 @@ impl CompactionEffect for GooseEffect {
     }
 }
 
-fn prepare_tool_requests(message: &mut Message, advertised_tools: &[rmcp::model::Tool]) {
+fn parse_call_tool_arguments(
+    raw: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(String, serde_json::Map<String, serde_json::Value>), String> {
+    let params: CallToolParams = serde_json::from_value(serde_json::Value::Object(raw.clone()))
+        .map_err(|error| {
+            format!(
+                "call_tool expects {{\"tool\": \"<exact MCP tool name>\", \"arguments_json\": \"<JSON object string>\"}}: {error}"
+            )
+        })?;
+    let tool = params.tool.trim().to_string();
+    if tool.is_empty() {
+        return Err("call_tool requires a non-empty `tool` name".to_string());
+    }
+    let raw_arguments = params.arguments_json.trim();
+    let arguments =
+        if raw_arguments.is_empty() {
+            serde_json::Map::new()
+        } else {
+            match serde_json::from_str::<serde_json::Value>(raw_arguments) {
+                Ok(serde_json::Value::Object(map)) => map,
+                Ok(_) => return Err(
+                    "call_tool `arguments_json` must be a JSON object string (for example \"{}\")"
+                        .to_string(),
+                ),
+                Err(error) => {
+                    return Err(format!(
+                        "call_tool `arguments_json` is not valid JSON: {error}"
+                    ))
+                }
+            }
+        };
+    Ok((tool, arguments))
+}
+
+fn resolve_call_tool(
+    request: &mut rmcp::model::CallToolRequestParams,
+    available_tools: &[rmcp::model::Tool],
+) -> Result<(), String> {
+    let raw = request.arguments.clone().unwrap_or_default();
+    let (name, arguments) = parse_call_tool_arguments(&raw)?;
+    let available: Vec<_> = available_tools
+        .iter()
+        .filter(|tool| {
+            tool.name.as_ref() != CALL_TOOL_TOOL_NAME
+                && tool.name.as_ref() != ENABLE_TOOLS_TOOL_NAME
+        })
+        .cloned()
+        .collect();
+    let resolved = available
+        .iter()
+        .find(|tool| tool.name.as_ref() == name)
+        .map(|tool| tool.name.to_string())
+        .or_else(|| {
+            let owners: Vec<_> = available
+                .iter()
+                .map(|tool| (tool.name.as_ref(), get_tool_owner(tool)))
+                .collect();
+            recover_mangled_tool_name(
+                &name,
+                owners.iter().map(|(name, owner)| (*name, owner.as_deref())),
+            )
+        })
+        .ok_or_else(|| format!("Unknown MCP tool in call_tool: {name}"))?;
+    request.name = resolved.into();
+    request.arguments = Some(arguments);
+    Ok(())
+}
+
+fn prepare_tool_requests(
+    message: &mut Message,
+    advertised_tools: &[rmcp::model::Tool],
+    available_tools: &[rmcp::model::Tool],
+    wrapper: bool,
+) {
     let tool_owners = advertised_tools
+        .iter()
+        .map(|tool| (tool.name.as_ref(), get_tool_owner(tool)))
+        .collect::<Vec<_>>();
+    let available_owners = available_tools
         .iter()
         .map(|tool| (tool.name.as_ref(), get_tool_owner(tool)))
         .collect::<Vec<_>>();
@@ -54,6 +155,14 @@ fn prepare_tool_requests(message: &mut Message, advertised_tools: &[rmcp::model:
         let Ok(tool_call) = &mut request.tool_call else {
             continue;
         };
+
+        if wrapper && tool_call.name.as_ref() == CALL_TOOL_TOOL_NAME {
+            if let Err(error) = resolve_call_tool(tool_call, available_tools) {
+                request.tool_call = Err(ErrorData::new(ErrorCode::INVALID_PARAMS, error, None));
+                continue;
+            }
+        }
+
         if !advertised_tools
             .iter()
             .any(|tool| tool.name == tool_call.name)
@@ -65,12 +174,34 @@ fn prepare_tool_requests(message: &mut Message, advertised_tools: &[rmcp::model:
                     .map(|(name, owner)| (*name, owner.as_deref())),
             ) {
                 tool_call.name = recovered.into();
+            } else if wrapper
+                && !available_tools
+                    .iter()
+                    .any(|tool| tool.name == tool_call.name)
+            {
+                if let Some(recovered) = recover_mangled_tool_name(
+                    &tool_call.name,
+                    available_owners
+                        .iter()
+                        .map(|(name, owner)| (*name, owner.as_deref())),
+                ) {
+                    tool_call.name = recovered.into();
+                }
             }
         }
 
         let Some(tool) = advertised_tools
             .iter()
             .find(|tool| tool.name == tool_call.name)
+            .or_else(|| {
+                wrapper
+                    .then(|| {
+                        available_tools
+                            .iter()
+                            .find(|tool| tool.name == tool_call.name)
+                    })
+                    .flatten()
+            })
         else {
             continue;
         };
@@ -128,6 +259,25 @@ impl Provider for GooseInferenceProvider {
             .chain(toolshim_tools.iter())
             .cloned()
             .collect::<Vec<_>>();
+        let wrapper = self.deferral.is_wrapper();
+        let available_tools: Vec<rmcp::model::Tool> = if wrapper {
+            let snapshot = self
+                .tool_snapshot
+                .lock()
+                .expect("tool snapshot unavailable")
+                .clone();
+            match snapshot {
+                Some(snapshot) => snapshot
+                    .tools()
+                    .await
+                    .into_iter()
+                    .filter(is_tool_visible_to_model)
+                    .collect(),
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
         let session_id = crate::session_context::current_session_id().unwrap_or_default();
         let stream = crate::agents::reply_parts::stream_response_from_provider(
             self.inner.clone(),
@@ -142,7 +292,12 @@ impl Provider for GooseInferenceProvider {
         Ok(Box::pin(stream.map(move |result| {
             result.map(|(message, usage)| {
                 let message = message.map(|mut message| {
-                    prepare_tool_requests(&mut message, &advertised_tools);
+                    prepare_tool_requests(
+                        &mut message,
+                        &advertised_tools,
+                        &available_tools,
+                        wrapper,
+                    );
                     message
                 });
                 (message, usage)
@@ -191,7 +346,7 @@ mod canonicalization_tests {
         )];
         let mut message = request("developer.shell");
 
-        prepare_tool_requests(&mut message, &advertised);
+        prepare_tool_requests(&mut message, &advertised, &[], false);
 
         assert_eq!(tool_name(&message), "developer__shell");
     }
@@ -208,13 +363,13 @@ mod canonicalization_tests {
         })))];
         let mut message = request("developer.shell");
 
-        prepare_tool_requests(&mut message, &advertised);
+        prepare_tool_requests(&mut message, &advertised, &[], false);
 
         assert_eq!(tool_name(&message), "shell");
 
         let mut message = request("developer__shell");
 
-        prepare_tool_requests(&mut message, &advertised);
+        prepare_tool_requests(&mut message, &advertised, &[], false);
 
         assert_eq!(tool_name(&message), "shell");
     }
@@ -228,7 +383,7 @@ mod canonicalization_tests {
         )];
         let mut message = request("developer.shell!");
 
-        prepare_tool_requests(&mut message, &advertised);
+        prepare_tool_requests(&mut message, &advertised, &[], false);
 
         assert_eq!(tool_name(&message), "developer.shell!");
     }
@@ -263,7 +418,7 @@ mod canonicalization_tests {
             Some(serde_json::json!({ TOOL_META_EXTERNAL_DISPATCH_KEY: true })),
         );
 
-        prepare_tool_requests(&mut message, &advertised);
+        prepare_tool_requests(&mut message, &advertised, &[], false);
 
         let request = tool_request(&message);
         let arguments = request
@@ -298,7 +453,7 @@ mod canonicalization_tests {
                 .with_arguments(object!({ "left": 2, "right": 3 }))),
         );
 
-        prepare_tool_requests(&mut message, &advertised);
+        prepare_tool_requests(&mut message, &advertised, &[], false);
 
         assert_eq!(
             tool_request(&message)
@@ -310,5 +465,73 @@ mod canonicalization_tests {
                 .unwrap(),
             &object!({ "left": 2, "right": 3 })
         );
+    }
+
+    #[test]
+    fn call_tool_wrapper_resolves_the_real_tool_and_coerces_arguments() {
+        let advertised = vec![rmcp::model::Tool::new(
+            CALL_TOOL_TOOL_NAME,
+            "run a tool",
+            object!({
+                "type": "object",
+                "properties": {
+                    "tool": { "type": "string" },
+                    "arguments_json": { "type": "string" }
+                }
+            }),
+        )];
+        let available = vec![rmcp::model::Tool::new(
+            "calculator__add",
+            "add a value",
+            object!({
+                "type": "object",
+                "properties": { "value": { "type": "integer" } }
+            }),
+        )];
+        let mut message = Message::assistant().with_tool_request(
+            "request",
+            Ok(
+                CallToolRequestParams::new("call_tool").with_arguments(object!({
+                    "tool": "calculator__add",
+                    "arguments_json": "{\"value\":\"4\"}"
+                })),
+            ),
+        );
+
+        prepare_tool_requests(&mut message, &advertised, &available, true);
+
+        let call = tool_request(&message)
+            .tool_call
+            .as_ref()
+            .expect("rewritten call");
+        assert_eq!(call.name.as_ref(), "calculator__add");
+        assert_eq!(call.arguments.as_ref().unwrap()["value"], 4);
+    }
+
+    #[test]
+    fn call_tool_wrapper_rejects_an_unknown_tool_name() {
+        let advertised = vec![rmcp::model::Tool::new(
+            CALL_TOOL_TOOL_NAME,
+            "run a tool",
+            object!({"type": "object"}),
+        )];
+        let available = vec![rmcp::model::Tool::new(
+            "calculator__add",
+            "add a value",
+            object!({"type": "object"}),
+        )];
+        let mut message = Message::assistant().with_tool_request(
+            "request",
+            Ok(
+                CallToolRequestParams::new("call_tool").with_arguments(object!({
+                    "tool": "calculator__missing",
+                    "arguments_json": "{}"
+                })),
+            ),
+        );
+
+        prepare_tool_requests(&mut message, &advertised, &available, true);
+
+        assert!(tool_request(&message).tool_call.is_err());
     }
 }

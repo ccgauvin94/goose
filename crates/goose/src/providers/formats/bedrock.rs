@@ -243,7 +243,6 @@ pub fn to_bedrock_message_content(
                 Err(_) => bedrock::ContentBlock::Text("".to_string()),
             }
         }
-        MessageContent::ProviderNative(_) => bedrock::ContentBlock::Text(String::new()),
         MessageContent::SystemNotification(_) => {
             bail!("SystemNotification should not get passed to the provider")
         }

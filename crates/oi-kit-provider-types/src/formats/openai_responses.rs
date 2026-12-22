@@ -168,46 +168,6 @@ pub enum ResponseOutputItem {
         name: String,
         arguments: String,
     },
-    ToolSearchCall {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        call_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        execution: Option<String>,
-        #[serde(default)]
-        arguments: Value,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        status: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        created_by: Option<String>,
-    },
-    ToolSearchOutput {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        call_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        execution: Option<String>,
-        #[serde(default)]
-        tools: Vec<Value>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        status: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        created_by: Option<String>,
-    },
-    AdditionalTools {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
-        #[serde(default = "default_developer_role")]
-        role: String,
-        #[serde(default)]
-        tools: Vec<Value>,
-    },
-}
-
-fn default_developer_role() -> String {
-    "developer".to_string()
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -554,42 +514,6 @@ pub enum ResponseOutputItemInfo {
         name: String,
         arguments: String,
     },
-    ToolSearchCall {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        call_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        execution: Option<String>,
-        #[serde(default)]
-        arguments: Value,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        status: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        created_by: Option<String>,
-    },
-    ToolSearchOutput {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        call_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        execution: Option<String>,
-        #[serde(default)]
-        tools: Vec<Value>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        status: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        created_by: Option<String>,
-    },
-    AdditionalTools {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
-        #[serde(default = "default_developer_role")]
-        role: String,
-        #[serde(default)]
-        tools: Vec<Value>,
-    },
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -725,22 +649,6 @@ fn add_message_items(
                             "text": unsupported_document_text(document, UNSUPPORTED_MEDIA_TYPE_REASON)
                         }));
                     }
-                }
-                MessageContentBlock::ProviderNative(native)
-                    if matches!(
-                        native.block_type.as_str(),
-                        "tool_search_call" | "tool_search_output" | "additional_tools"
-                    ) =>
-                {
-                    if !text_items.is_empty() {
-                        input_items.push(json!({
-                            "type": "message",
-                            "role": role,
-                            "content": text_items
-                        }));
-                        text_items = Vec::new();
-                    }
-                    input_items.push(native.raw.clone());
                 }
                 MessageContentBlock::ToolResponse(response) => {
                     if !text_items.is_empty() {
@@ -964,35 +872,18 @@ pub fn create_responses_request_for_model(
     }
 
     if !tools.is_empty() {
-        let deferred_tools: Vec<String> = model_config
-            .request_param::<Vec<String>>("defer_tool_schemas")
-            .unwrap_or_default();
-        let mut has_deferred = false;
-        let mut tools_spec: Vec<Value> = tools
+        let tools_spec: Vec<Value> = tools
             .iter()
             .map(|tool| {
-                let mut spec = json!({
+                json!({
                     "type": "function",
                     "name": tool.name,
                     "description": tool.description,
                     "parameters": tool.input_schema,
                     "strict": false,
-                });
-                if deferred_tools.iter().any(|name| name == tool.name.as_ref()) {
-                    spec.as_object_mut()
-                        .expect("a function tool is an object")
-                        .insert("defer_loading".to_string(), json!(true));
-                    has_deferred = true;
-                }
-                spec
+                })
             })
             .collect();
-
-        if has_deferred {
-            // Hosted tool search discovers the deferred definitions and injects
-            // the loaded subset at the end of the context, preserving the cache.
-            tools_spec.push(json!({ "type": "tool_search" }));
-        }
 
         payload
             .as_object_mut()
@@ -1173,74 +1064,6 @@ fn sanitize_tool_request_id(id: &str, seen_ids: &mut HashSet<String>) -> anyhow:
     Ok(id)
 }
 
-fn tool_search_call_raw(
-    id: Option<&str>,
-    call_id: Option<&str>,
-    execution: Option<&str>,
-    arguments: &Value,
-    status: Option<&str>,
-    created_by: Option<&str>,
-) -> Value {
-    let mut raw = json!({
-        "type": "tool_search_call",
-        "call_id": call_id,
-        "arguments": arguments,
-    });
-    if let Some(id) = id {
-        raw["id"] = json!(id);
-    }
-    if let Some(execution) = execution {
-        raw["execution"] = json!(execution);
-    }
-    if let Some(status) = status {
-        raw["status"] = json!(status);
-    }
-    if let Some(created_by) = created_by {
-        raw["created_by"] = json!(created_by);
-    }
-    raw
-}
-
-fn tool_search_output_raw(
-    id: Option<&str>,
-    call_id: Option<&str>,
-    execution: Option<&str>,
-    tools: &[Value],
-    status: Option<&str>,
-    created_by: Option<&str>,
-) -> Value {
-    let mut raw = json!({
-        "type": "tool_search_output",
-        "call_id": call_id,
-        "tools": tools,
-    });
-    if let Some(id) = id {
-        raw["id"] = json!(id);
-    }
-    if let Some(execution) = execution {
-        raw["execution"] = json!(execution);
-    }
-    if let Some(status) = status {
-        raw["status"] = json!(status);
-    }
-    if let Some(created_by) = created_by {
-        raw["created_by"] = json!(created_by);
-    }
-    raw
-}
-
-fn additional_tools_raw(id: Option<&str>, role: &str, tools: &[Value]) -> Value {
-    let mut raw = json!({
-        "type": "additional_tools",
-        "role": role,
-        "tools": tools,
-    });
-    if let Some(id) = id {
-        raw["id"] = json!(id);
-    }
-    raw
-}
-
 pub fn responses_api_to_message(response: &ResponsesApiResponse) -> anyhow::Result<Message> {
     let mut content = Vec::new();
     let mut tool_request_ids = HashSet::new();
@@ -1312,52 +1135,6 @@ pub fn responses_api_to_message(response: &ResponsesApiResponse) -> anyhow::Resu
                     request_id,
                     Ok(CallToolRequestParams::new(strip_unicode_tags(name))
                         .with_arguments(object(parsed_args))),
-                ));
-            }
-            ResponseOutputItem::ToolSearchCall {
-                id,
-                call_id,
-                execution,
-                arguments,
-                status,
-                created_by,
-            } => {
-                content.push(MessageContentBlock::provider_native(
-                    "tool_search_call",
-                    tool_search_call_raw(
-                        id.as_deref(),
-                        call_id.as_deref(),
-                        execution.as_deref(),
-                        arguments,
-                        status.as_deref(),
-                        created_by.as_deref(),
-                    ),
-                ));
-            }
-            ResponseOutputItem::ToolSearchOutput {
-                id,
-                call_id,
-                execution,
-                tools,
-                status,
-                created_by,
-            } => {
-                content.push(MessageContentBlock::provider_native(
-                    "tool_search_output",
-                    tool_search_output_raw(
-                        id.as_deref(),
-                        call_id.as_deref(),
-                        execution.as_deref(),
-                        tools,
-                        status.as_deref(),
-                        created_by.as_deref(),
-                    ),
-                ));
-            }
-            ResponseOutputItem::AdditionalTools { id, role, tools } => {
-                content.push(MessageContentBlock::provider_native(
-                    "additional_tools",
-                    additional_tools_raw(id.as_deref(), role, tools),
                 ));
             }
         }
@@ -1452,52 +1229,6 @@ fn process_streaming_output_items(
                     request_id,
                     Ok(CallToolRequestParams::new(strip_unicode_tags(&name))
                         .with_arguments(object(parsed_args))),
-                ));
-            }
-            ResponseOutputItemInfo::ToolSearchCall {
-                id,
-                call_id,
-                execution,
-                arguments,
-                status,
-                created_by,
-            } => {
-                content.push(MessageContentBlock::provider_native(
-                    "tool_search_call",
-                    tool_search_call_raw(
-                        id.as_deref(),
-                        call_id.as_deref(),
-                        execution.as_deref(),
-                        &arguments,
-                        status.as_deref(),
-                        created_by.as_deref(),
-                    ),
-                ));
-            }
-            ResponseOutputItemInfo::ToolSearchOutput {
-                id,
-                call_id,
-                execution,
-                tools,
-                status,
-                created_by,
-            } => {
-                content.push(MessageContentBlock::provider_native(
-                    "tool_search_output",
-                    tool_search_output_raw(
-                        id.as_deref(),
-                        call_id.as_deref(),
-                        execution.as_deref(),
-                        &tools,
-                        status.as_deref(),
-                        created_by.as_deref(),
-                    ),
-                ));
-            }
-            ResponseOutputItemInfo::AdditionalTools { id, role, tools } => {
-                content.push(MessageContentBlock::provider_native(
-                    "additional_tools",
-                    additional_tools_raw(id.as_deref(), &role, &tools),
                 ));
             }
         }
@@ -4130,180 +3861,6 @@ mod tests {
             ),
             None
         );
-        Ok(())
-    }
-
-    fn responses_model_config(deferred: &[&str]) -> ModelConfig {
-        let mut config = ModelConfig {
-            model_name: "gpt-5.4".to_string(),
-            context_limit: None,
-            temperature: None,
-            max_tokens: None,
-            toolshim: false,
-            toolshim_model: None,
-            request_params: None,
-            reasoning: None,
-            supports_vision: None,
-            request_headers: None,
-        };
-        if !deferred.is_empty() {
-            config.request_params = Some(std::collections::HashMap::from([(
-                "defer_tool_schemas".to_string(),
-                json!(deferred),
-            )]));
-        }
-        config
-    }
-
-    fn test_function_tool(name: &str) -> Tool {
-        Tool::new(
-            name.to_string(),
-            format!("The {name} tool"),
-            object!({"type": "object", "properties": {}}),
-        )
-    }
-
-    #[test]
-    fn responses_request_marks_deferred_tools_and_adds_hosted_tool_search() -> anyhow::Result<()> {
-        let tools = vec![test_function_tool("eager"), test_function_tool("deferred")];
-        let messages = [Message::user().with_text("hi")];
-        let config = responses_model_config(&["deferred"]);
-
-        let payload = create_responses_request_for_model(
-            &config,
-            "gpt-5.4",
-            "gpt-5.4",
-            "system",
-            &messages,
-            &tools,
-            ReasoningFormat::OpenAi,
-        )?;
-
-        let specs = payload["tools"].as_array().expect("tools array");
-        assert_eq!(specs.len(), 3);
-        assert_eq!(specs[0]["name"], "eager");
-        assert!(specs[0].get("defer_loading").is_none());
-        assert_eq!(specs[1]["name"], "deferred");
-        assert_eq!(specs[1]["defer_loading"], json!(true));
-        assert_eq!(specs[2], json!({"type": "tool_search"}));
-        assert!(payload.get("defer_tool_schemas").is_none());
-        assert!(payload.get("tool_search").is_none());
-
-        let undeferred = create_responses_request_for_model(
-            &responses_model_config(&[]),
-            "gpt-5.4",
-            "gpt-5.4",
-            "system",
-            &messages,
-            &tools,
-            ReasoningFormat::OpenAi,
-        )?;
-        let specs = undeferred["tools"].as_array().expect("tools array");
-        assert_eq!(specs.len(), 2);
-        assert!(specs
-            .iter()
-            .all(|spec| spec.get("defer_loading").is_none() && spec["type"] != "tool_search"));
-        Ok(())
-    }
-
-    #[test]
-    fn responses_tool_search_items_round_trip_as_provider_native() -> anyhow::Result<()> {
-        let response: ResponsesApiResponse = serde_json::from_value(json!({
-            "id": "resp_search",
-            "object": "response",
-            "status": "completed",
-            "model": "gpt-5.4",
-            "output": [
-                {
-                    "type": "tool_search_call",
-                    "id": "tsc_1",
-                    "call_id": null,
-                    "execution": "server",
-                    "arguments": {"paths": ["crm"]},
-                    "status": "completed"
-                },
-                {
-                    "type": "tool_search_output",
-                    "id": "tso_1",
-                    "call_id": null,
-                    "execution": "server",
-                    "status": "completed",
-                    "tools": [{
-                        "type": "function",
-                        "name": "crm__list_open_orders",
-                        "description": "List open orders.",
-                        "parameters": {"type": "object", "properties": {}},
-                        "defer_loading": true,
-                        "strict": false
-                    }]
-                },
-                {
-                    "type": "function_call",
-                    "id": "fc_1",
-                    "call_id": "call_1",
-                    "name": "crm__list_open_orders",
-                    "arguments": "{}"
-                }
-            ]
-        }))?;
-
-        let message = responses_api_to_message(&response)?;
-        let native: Vec<_> = message
-            .content
-            .iter()
-            .filter_map(MessageContentBlock::as_provider_native)
-            .collect();
-        assert_eq!(native.len(), 2);
-        assert_eq!(native[0].block_type, "tool_search_call");
-        assert_eq!(native[0].raw["arguments"], json!({"paths": ["crm"]}));
-        assert_eq!(native[1].block_type, "tool_search_output");
-        assert_eq!(native[1].raw["tools"][0]["name"], "crm__list_open_orders");
-
-        let mut input = Vec::new();
-        add_message_items(&mut input, &[message], false, "gpt-5.4");
-        assert_eq!(input[0]["type"], "tool_search_call");
-        assert_eq!(input[1]["type"], "tool_search_output");
-        assert_eq!(input[1]["tools"][0]["name"], "crm__list_open_orders");
-        assert_eq!(input[2]["type"], "function_call");
-        Ok(())
-    }
-
-    #[test]
-    fn responses_streaming_output_items_keep_tool_search_items() -> anyhow::Result<()> {
-        let items: Vec<ResponseOutputItemInfo> = serde_json::from_value(json!([
-            {
-                "type": "tool_search_call",
-                "id": "tsc_1",
-                "call_id": null,
-                "execution": "server",
-                "arguments": {"paths": ["crm"]},
-                "status": "completed"
-            },
-            {
-                "type": "tool_search_output",
-                "id": "tso_1",
-                "call_id": null,
-                "execution": "server",
-                "status": "completed",
-                "tools": [{"type": "function", "name": "crm__list_open_orders"}]
-            },
-            {
-                "type": "additional_tools",
-                "id": "at_1",
-                "role": "developer",
-                "tools": [{"type": "function", "name": "manual_tool"}]
-            }
-        ]))?;
-
-        let content = process_streaming_output_items(items, false)?;
-        let native: Vec<_> = content
-            .iter()
-            .filter_map(MessageContentBlock::as_provider_native)
-            .collect();
-        assert_eq!(native.len(), 3);
-        assert_eq!(native[0].block_type, "tool_search_call");
-        assert_eq!(native[1].block_type, "tool_search_output");
-        assert_eq!(native[2].block_type, "additional_tools");
         Ok(())
     }
 }
