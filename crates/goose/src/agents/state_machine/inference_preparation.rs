@@ -55,9 +55,27 @@ impl InferenceRequestPreparer<Session> for GooseInferenceRequestPreparer<'_> {
         let code_execution_mode = false;
 
         let goose_mode = session.goose_mode;
+        let snapshot = if self.deferral.is_wrapper() {
+            self.tool_snapshot
+                .lock()
+                .expect("tool snapshot unavailable")
+                .clone()
+        } else {
+            None
+        };
         if goose_mode == GooseMode::SmartApprove {
-            self.tool_inspection_manager
-                .apply_tool_annotations(&input.tools);
+            if let Some(snapshot) = snapshot.as_ref() {
+                // wrapper mode hides MCP tools from the request's tool list; their
+                // read-only hints still have to reach permission inspection or every
+                // call falls through to the LLM read-only detector.
+                let mut annotation_tools = input.tools.clone();
+                annotation_tools.extend(snapshot.tools().await);
+                self.tool_inspection_manager
+                    .apply_tool_annotations(&annotation_tools);
+            } else {
+                self.tool_inspection_manager
+                    .apply_tool_annotations(&input.tools);
+            }
         }
         let tools =
             crate::agents::reply_parts::prepare_inference_tools(input.tools, code_execution_mode);
@@ -85,11 +103,6 @@ impl InferenceRequestPreparer<Session> for GooseInferenceRequestPreparer<'_> {
         .into_iter()
         .collect();
         let permitted_tools = if self.deferral.is_wrapper() && !code_execution_mode {
-            let snapshot = self
-                .tool_snapshot
-                .lock()
-                .expect("tool snapshot unavailable")
-                .clone();
             match snapshot {
                 Some(snapshot) => {
                     let names = deferred_tool_names(&snapshot, &self.always_load_tools).await;
