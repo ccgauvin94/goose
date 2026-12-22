@@ -166,6 +166,7 @@ fn rewrite_history_for_wrapper(
     for message in messages {
         let mut message = message.clone();
         let mut stripped_leaked_text = false;
+        let assistant = message.role == rmcp::model::Role::Assistant;
         for content in &mut message.content {
             match content {
                 MessageContent::ToolRequest(request) => {
@@ -191,7 +192,7 @@ fn rewrite_history_for_wrapper(
                     call.name = CALL_TOOL_TOOL_NAME.into();
                     call.arguments = Some(wrapper_arguments);
                 }
-                MessageContent::Text(text) if text.text.contains("[TOOL_CALLS]") => {
+                MessageContent::Text(text) if assistant && text.text.contains("[TOOL_CALLS]") => {
                     let (remainder, calls) =
                         parse_leaked_tool_calls(&text.text, advertised_tools, available_tools);
                     if !calls.is_empty() {
@@ -877,13 +878,20 @@ mod canonicalization_tests {
         let only_leak = Message::assistant().with_text(
             "[TOOL_CALLS]nextcloud__nc_calendar_update_todo[ARGS]{\"calendar_name\":\"watch-list\"}",
         );
+        let user_text = "[TOOL_CALLS]nextcloud__nc_calendar_update_todo[ARGS]{}";
+        let user = Message::user().with_text(user_text);
 
         let rewritten =
-            rewrite_history_for_wrapper(&[with_prose, only_leak], &advertised, &available);
+            rewrite_history_for_wrapper(&[with_prose, only_leak, user], &advertised, &available);
 
-        assert_eq!(rewritten.len(), 1);
+        assert_eq!(rewritten.len(), 2);
         assert_eq!(rewritten[0].as_concat_text().trim(), "I'll update it.");
         assert!(!rewritten[0].as_concat_text().contains("[TOOL_CALLS]"));
+        assert_eq!(
+            rewritten[1].as_concat_text(),
+            user_text,
+            "user text must never be sanitized"
+        );
     }
 
     #[test]
