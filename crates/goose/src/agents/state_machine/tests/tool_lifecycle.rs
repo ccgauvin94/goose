@@ -188,117 +188,59 @@ async fn configured_tools_remain_eager_with_deferral() -> Result<()> {
 }
 
 #[tokio::test]
-async fn a_call_verb_resolves_the_recipe_spelling_of_a_name() -> Result<()> {
+async fn provider_deferral_leaves_every_tool_to_the_provider() -> Result<()> {
     let (pipeline, api) = test_pipeline().await?;
-    let pipeline = pipeline.with_index_tools();
-    let verb = "calculator__call";
-    // The tool is `calculator__add`; the prose says `calculator_add`. The verb qualifies
-    // what it is given, so without resolution this becomes `calculator__calculator_add`.
-    api.on("add one")
-        .call(
-            verb,
-            json!({"tool": "calculator_add", "arguments": value(1)}),
-        )
-        .times(1);
-    api.on(r#""input_schema""#)
-        .call(
-            verb,
-            json!({"tool": "calculator_add", "arguments": value(1)}),
-        )
-        .times(1);
+    let pipeline = pipeline.with_provider_deferral().record_model_configs();
+    api.on("add one").call(ADD, value(1));
     api.on("result: 1").reply("one");
 
-    let result = pipeline.run(["add one"]).await?;
+    pipeline.run(["add one"]).await?;
 
-    result.assert_message(-1, Agent, "one");
-    assert_eq!(pipeline.calculator_total(), 1);
-    Ok(())
-}
-
-#[tokio::test]
-async fn find_tools_lists_what_an_extension_offers() -> Result<()> {
-    let (pipeline, api) = test_pipeline().await?;
-    let pipeline = pipeline.with_index_tools();
-    api.on("what can I add")
-        .call("find_tools", json!({"query": "add"}))
-        .times(1);
-    // The answer carries the tool's name, which is how the model learns what to call.
-    api.on(r#""calculator__add""#).reply("found it");
-
-    let result = pipeline.run(["what can I add"]).await?;
-
-    assert!(api.calls()[0].advertises_tool("find_tools"));
-    result.assert_message(-1, Agent, "found it");
-    Ok(())
-}
-
-#[tokio::test]
-async fn index_tools_reach_a_tool_through_its_extensions_call_verb() -> Result<()> {
-    let (pipeline, api) = test_pipeline().await?;
-    let pipeline = pipeline.with_index_tools();
-    let verb = "calculator__call";
-    api.on("add one")
-        .call(verb, json!({"tool": ADD, "arguments": value(1)}))
-        .times(1);
-    // The first call to a tool behind the index answers with its definition; the retry runs.
-    api.on(r#""input_schema""#)
-        .call(verb, json!({"tool": ADD, "arguments": value(1)}))
-        .times(1);
-    api.on("result: 1").reply("one");
-
-    let result = pipeline.run(["add one"]).await?;
-
-    let first = &api.calls()[0];
-    assert!(first.advertises_tool(verb));
-    assert!(!first.advertises_tool(ADD));
-    assert!(first.system_contains("one call verb per extension"));
-    // Two calls, one execution: the rewrite turned the verb into the real tool, and the
-    // first of the two was the schema load.
-    assert_eq!(pipeline.calculator_total(), 1);
-    result.assert_message(-1, Agent, "one");
-    // The block never gains the tool, however much is discovered through it.
     let calls = api.calls();
-    assert!(!calls.last().unwrap().advertises_tool(ADD));
+    // The provider's search tool publishes discovery, so goose filters nothing
+    // and adds no `enable_tools`.
+    assert!(calls[0].advertises_tool(ADD));
+    assert!(calls[0].advertises_tool(DIVIDE));
+    assert!(!calls[0].advertises_tool("enable_tools"));
+    assert!(!calls[0].system_contains("MCP tools available to enable"));
+    // goose still names what it withheld: the provider's search tool cannot
+    assert!(calls[0].system_contains("Tools whose definitions are not loaded"));
+    assert!(calls[0].system_contains(ADD));
+    // app-only tools are still not model-visible
+    assert!(!calls[0].advertises_tool(APP_ONLY));
+
+    let params = pipeline.recorded_request_params();
+    let params = params[0]
+        .as_ref()
+        .expect("provider-native deferral must stamp the request");
+    assert_eq!(
+        params["tool_search"],
+        serde_json::json!("tool_search_tool_regex_20251119")
+    );
+    let deferred = params["defer_tool_schemas"]
+        .as_array()
+        .expect("deferred tool names");
+    assert!(deferred.iter().any(|name| name == ADD));
+    assert!(!deferred.iter().any(|name| name == APP_ONLY));
     Ok(())
 }
 
 #[tokio::test]
-async fn stub_tools_load_their_schema_on_the_first_call() -> Result<()> {
+async fn lookup_deferral_stamps_nothing_for_the_provider() -> Result<()> {
     let (pipeline, api) = test_pipeline().await?;
-    let pipeline = pipeline.with_stub_tools();
-    api.on("add one")
-        .call(ADD, json!({"arguments_json": "{}"}))
-        .times(1);
-    // The definition comes back as the answer to that call, so the model can retry with
-    // the real arguments inside the string the engine is able to generate.
-    api.on(r#""input_schema""#)
-        .call(ADD, json!({"arguments_json": "{\"value\": 1}"}))
-        .times(1);
-    api.on("result: 1").reply("one");
+    let pipeline = pipeline.with_deferred_tools().record_model_configs();
+    api.on("hello").reply("hi there!");
 
-    let result = pipeline.run(["add one"]).await?;
+    pipeline.run(["hello"]).await?;
 
-    // The name is in the block behind a stand-in — that is what an engine whose tool
-    // grammar enumerates the request's tools needs — and the real schema is still absent.
-    let first = &api.calls()[0];
-    assert!(first.advertises_tool(ADD));
-    let schema = first.tool_schema(ADD).expect("the stand-in is advertised");
-    assert!(schema["properties"].get("arguments_json").is_some());
-    assert!(schema["properties"].get("value").is_none());
-    assert!(first.system_contains(ADD));
-    // Two calls, one execution: the first call loaded the definition instead of running
-    // the tool, and the retry carried the real arguments inside the string.
-    assert_eq!(pipeline.calculator_total(), 1);
-    result.assert_message(-1, Agent, "one");
-
-    // Loading a definition never moves the head: the request that ran the tool still
-    // advertises the stand-in, not the schema that came back in the transcript.
-    let calls = api.calls();
-    let last = calls.last().unwrap();
-    assert!(last.advertises_tool(ADD));
-    assert!(last.tool_schema(ADD).unwrap()["properties"]
-        .get("value")
-        .is_none());
+    let params = pipeline.recorded_request_params();
+    let stamped = params[0].as_ref();
+    assert!(
+        stamped.is_none_or(|params| {
+            !params.contains_key("defer_tool_schemas") && !params.contains_key("tool_search")
+        }),
+        "lookup deferral must not stamp provider-native deferral: {params:?}"
+    );
     Ok(())
 }
 
@@ -309,50 +251,33 @@ async fn deferred_tools_follow_the_conversation_lifecycle() -> Result<()> {
     api.on("add one")
         .call("enable_tools", json!({"tool_names": [ADD]}))
         .times(1);
-    // The definition comes back in the transcript; the call that follows is to a name
-    // the tool block never carried, and that is the whole point: loading a definition
-    // must not move the head, so the tool is callable without being promoted into it.
-    api.on(r#""input_schema""#)
-        .unadvertised_call(ADD, value(1))
-        .times(1);
+    api.on(r#""enabled":["calculator__add"]"#)
+        .call(ADD, value(1));
     api.on("result: 1").reply("one");
     let result = pipeline.run(["add one"]).await?;
     assert!(!api.calls()[0].advertises_tool(ADD));
     assert!(api.calls()[0].system_contains(ADD));
-    assert!(api.calls()[0].system_contains("Tools you can call, by name"));
     result.assert_message(-1, Agent, "one");
-    // The second request in that run asked for nothing new: the definition is in the
-    // transcript and the block is unchanged, so the head is byte-identical to the first.
-    assert!(!api.calls().last().unwrap().advertises_tool(ADD));
 
     let pipeline = pipeline.reconstruct().await?;
     api.on("Please summarize the conversation history")
         .reply("summary");
     pipeline.run(["/compact"]).await?;
-    // Compaction rewrites history, but the roster is the head and it does not shrink,
-    // so the tool that was loaded before compaction is still callable after it.
-    api.on("add two").unadvertised_call(ADD, value(2));
+    api.on("add two").call(ADD, value(2));
     api.on("result: 3").reply("three");
     pipeline
         .run(["add two"])
         .await?
         .assert_message(-1, Agent, "three");
-    assert!(!api.calls().last().unwrap().advertises_tool(ADD));
+    assert!(!api.calls().last().unwrap().input_contains(r#""enabled""#));
 
-    let before = pipeline.calculator_total();
     pipeline.run(["/clear"]).await?;
-    // Clearing the transcript drops every loaded definition; the call still runs.
-    // Callability lives in the roster, not in the conversation, so nothing has to
-    // be loaded again before the tool can be used.
-    api.on("add again")
-        .unadvertised_call(ADD, value(1))
-        .times(1);
-    api.on("result:").reply("cleared and still callable");
+    api.on("add again").unadvertised_call(ADD, value(1));
+    api.on("not available").reply("enable it again");
     pipeline
         .run(["add again"])
         .await?
-        .assert_message(-1, Agent, "cleared and still callable");
-    assert_eq!(pipeline.calculator_total(), before + 1);
+        .assert_message(-2, ToolResponse, "not available");
     Ok(())
 }
 

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use anyhow::Result;
@@ -305,15 +305,9 @@ impl TestPipeline {
         self
     }
 
-    pub(super) fn with_stub_tools(mut self) -> Self {
+    pub(super) fn with_provider_deferral(mut self) -> Self {
         assert!(!self.services.initialized());
-        self.turn_settings.deferral = ToolDeferralStrategy::Stub;
-        self
-    }
-
-    pub(super) fn with_index_tools(mut self) -> Self {
-        assert!(!self.services.initialized());
-        self.turn_settings.deferral = ToolDeferralStrategy::Index;
+        self.turn_settings.deferral = ToolDeferralStrategy::Provider;
         self
     }
 
@@ -356,6 +350,19 @@ impl TestPipeline {
             .unwrap()
             .iter()
             .map(ModelConfig::thinking_effort)
+            .collect()
+    }
+
+    pub(super) fn recorded_request_params(
+        &self,
+    ) -> Vec<Option<HashMap<String, serde_json::Value>>> {
+        self.recorded_model_configs
+            .as_ref()
+            .expect("model config recording was not enabled")
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|config| config.request_params.clone())
             .collect()
     }
 
@@ -1280,10 +1287,9 @@ impl TestRun {
     }
 }
 
-const TOOL_OPERATIONS: [&str; 9] = [
+const TOOL_OPERATIONS: [&str; 8] = [
     "final_output",
     "tool_approval",
-    "stub_definitions",
     "skills",
     "expired_tools",
     "extensions",

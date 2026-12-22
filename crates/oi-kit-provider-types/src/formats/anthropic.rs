@@ -1,6 +1,6 @@
 use crate::canonical::maybe_get_canonical_model;
 use crate::canonical::ThinkingMode;
-use crate::conversation::message::{Message, MessageContentBlock};
+use crate::conversation::message::{Message, MessageContentBlock, ProviderNativeContentBlock};
 use crate::conversation::token_usage::{CostSource, ProviderUsage, Usage};
 use crate::documents::{
     convert_document, document_media_type_is_supported, unsupported_document_text, DocumentFormat,
@@ -68,6 +68,18 @@ pub struct AnthropicFormatOptions {
     pub cache_ttl: Option<CacheTtl>,
     pub prefix_mismatch_behavior: Option<PrefixMismatchBehavior>,
     pub strip_thinking_history: bool,
+    /// Anthropic deferred loading: the tools whose definitions stay out of the prompt until a search finds them.
+    /// Empty unless the request defers; the search tool below is what discovers them.
+    pub defer_tool_schemas: Vec<String>,
+    /// The request `type` of the tool search tool to declare beside them
+    /// (`tool_search_tool_regex_20251119` or `tool_search_tool_bm25_20251119`). None: no search tool.
+    pub tool_search: Option<String>,
+    /// The tools this request actually declares. A replayed search result that references
+    /// anything else is dropped: the tool is gone from the session (an extension that left the
+    /// lease, a session that never had it), and the API rejects the whole request over one
+    /// stale reference — which would brick a chat whose history outlives a tool.
+    /// Empty means "do not prune", which is what every non-deferring caller wants.
+    pub known_tools: Vec<String>,
 }
 
 impl AnthropicFormatOptions {
@@ -121,6 +133,13 @@ impl AnthropicFormatOptions {
             cache_ttl,
             prefix_mismatch_behavior,
             strip_thinking_history: self.strip_thinking_history,
+            defer_tool_schemas: model_config
+                .request_param::<Vec<String>>("defer_tool_schemas")
+                .unwrap_or(self.defer_tool_schemas),
+            tool_search: model_config
+                .request_param::<String>("tool_search")
+                .or(self.tool_search),
+            known_tools: self.known_tools,
         }
     }
 
@@ -250,7 +269,10 @@ const TOOL_USE_TYPE: &str = "tool_use";
 const TOOL_RESULT_TYPE: &str = "tool_result";
 const THINKING_TYPE: &str = "thinking";
 const REDACTED_THINKING_TYPE: &str = "redacted_thinking";
+const SERVER_TOOL_USE_TYPE: &str = "server_tool_use";
+const TOOL_SEARCH_TOOL_RESULT_TYPE: &str = "tool_search_tool_result";
 const CACHE_CONTROL_FIELD: &str = "cache_control";
+const DEFER_LOADING_FIELD: &str = "defer_loading";
 const ID_FIELD: &str = "id";
 const NAME_FIELD: &str = "name";
 const INPUT_FIELD: &str = "input";
@@ -290,6 +312,44 @@ const REFUSAL_FALLBACK_DETAILS: &str = "No additional details were provided.";
 /// See issue #9287.
 fn args_to_input_value(arguments: Option<JsonObject>) -> Value {
     Value::Object(arguments.unwrap_or_default())
+}
+
+/// A replayed `tool_search_tool_result`, with any reference to a tool this request does not
+/// declare removed. `None` means the block says nothing true any more and must not be sent.
+///
+/// The API rejects a request whose result references a tool that is not available, so one stale
+/// reference takes the whole conversation down — and history outlives tools: an extension leaves
+/// the lease, a session never had it, a tool is renamed. What the model loses is a definition it
+/// could not have used anyway.
+fn prune_tool_references(
+    native: &ProviderNativeContentBlock,
+    known_tools: &[String],
+) -> Option<serde_json::Value> {
+    if known_tools.is_empty() || native.block_type != TOOL_SEARCH_TOOL_RESULT_TYPE {
+        return Some(native.raw.clone());
+    }
+    let references = native
+        .raw
+        .pointer("/content/tool_references")
+        .and_then(|value| value.as_array())?;
+    let kept: Vec<serde_json::Value> = references
+        .iter()
+        .filter(|reference| {
+            reference
+                .get("tool_name")
+                .and_then(|name| name.as_str())
+                .is_some_and(|name| known_tools.iter().any(|known| known == name))
+        })
+        .cloned()
+        .collect();
+    if kept.len() == references.len() {
+        return Some(native.raw.clone());
+    }
+    let mut pruned = native.raw.clone();
+    pruned
+        .pointer_mut("/content/tool_references")
+        .map(|slot| *slot = serde_json::Value::Array(kept))?;
+    Some(pruned)
 }
 
 /// Convert internal Message format to Anthropic's API message specification
@@ -490,6 +550,14 @@ fn format_messages_with_options(
                         }));
                     }
                 }
+                // Anthropic's own tool blocks (server_tool_use / tool_search_tool_result)
+                // must go back byte-identical, in place, or the server cannot re-expand
+                // the tool definitions it discovered on the previous turn.
+                MessageContentBlock::ProviderNative(native) => {
+                    if let Some(block) = prune_tool_references(native, &options.known_tools) {
+                        content.push(block);
+                    }
+                }
                 MessageContentBlock::Image(image) => {
                     content.push(convert_image(image, &ImageFormat::Anthropic));
                 }
@@ -575,16 +643,46 @@ pub fn format_tools(tools: &[Tool], options: &AnthropicFormatOptions) -> Vec<Val
     let mut tool_specs = Vec::new();
 
     for tool in tools {
-        if unique_tools.insert(tool.name.clone()) {
+        let name = tool.name.to_string();
+        if unique_tools.insert(name.clone()) {
             let mut spec = json!({
-                NAME_FIELD: tool.name,
+                NAME_FIELD: name,
                 "input_schema": anthropic_flavored_input_schema(tool.input_schema.clone())
             });
             if let Some(description) = &tool.description {
                 spec["description"] = json!(description);
             }
+            // Deferred loading: the definition still travels with every request (the API needs it to expand a
+            // search's references) and stays out of the prompt's tool block until a search returns it.
+            if options.defer_tool_schemas.contains(&name) {
+                spec.as_object_mut()
+                    .expect("a tool spec is an object")
+                    .insert(DEFER_LOADING_FIELD.to_string(), json!(true));
+            }
             tool_specs.push(spec);
         }
+    }
+
+    // A request cannot defer every tool: at least one definition stays visible.
+    if !tool_specs.is_empty()
+        && tool_specs
+            .iter()
+            .all(|spec| spec.get(DEFER_LOADING_FIELD).is_some())
+    {
+        tool_specs[0]
+            .as_object_mut()
+            .expect("a tool spec is an object")
+            .remove(DEFER_LOADING_FIELD);
+    }
+
+    // The search tool is declared last and never deferred; its calls run on the server, so it reaches no client.
+    if let Some(search) = options.tool_search.as_deref() {
+        let name = if search.contains("bm25") {
+            "tool_search_tool_bm25"
+        } else {
+            "tool_search_tool_regex"
+        };
+        tool_specs.push(json!({ TYPE_FIELD: search, NAME_FIELD: name }));
     }
 
     if options.prompt_cache_disabled {
@@ -616,6 +714,16 @@ pub fn format_system(system: &str, options: &AnthropicFormatOptions) -> Value {
         TEXT_TYPE: system,
         CACHE_CONTROL_FIELD: options.cache_control()
     }])
+}
+
+/// Blocks Anthropic executes on its own side. goose has no structural model for
+/// them, but the server needs them echoed back verbatim to re-expand the tools it
+/// discovered, so they travel as raw JSON rather than being flattened or dropped.
+fn is_provider_native_block_type(block_type: &str) -> bool {
+    matches!(
+        block_type,
+        SERVER_TOOL_USE_TYPE | TOOL_SEARCH_TOOL_RESULT_TYPE
+    )
 }
 
 /// Convert Anthropic's API response to internal Message format
@@ -670,6 +778,9 @@ pub fn response_to_message(response: &Value) -> Result<Message> {
                     .and_then(|d| d.as_str())
                     .ok_or_else(|| anyhow!("Missing redacted_thinking data"))?;
                 message = message.with_redacted_thinking(data);
+            }
+            Some(block_type) if is_provider_native_block_type(block_type) => {
+                message = message.with_provider_native(block_type, block.clone());
             }
             _ => continue,
         }
@@ -1000,7 +1111,10 @@ pub fn create_request_for_model(
     tools: &[Tool],
     options: AnthropicFormatOptions,
 ) -> Result<Value> {
-    let options = options.for_model(provider_name, model_config);
+    let mut options = options.for_model(provider_name, model_config);
+    // The request knows which tools it declares, so a replayed search result that names any
+    // other one is dropped instead of sent (see `prune_tool_references`).
+    options.known_tools = tools.iter().map(|tool| tool.name.to_string()).collect();
     let anthropic_messages = format_messages_with_options(messages, &options);
     let tool_specs = format_tools(tools, &options);
     let system_spec = format_system(system, &options);
@@ -1098,7 +1212,16 @@ where
             arguments: String,
         }
 
+        /// A `server_tool_use` block: the engine's own tool call. Its input streams
+        /// as `input_json_delta`, so the block is only complete at `content_block_stop`.
+        struct StreamingServerToolUse {
+            id: String,
+            name: String,
+            input_json: String,
+        }
+
         let mut accumulated_tool_calls: std::collections::HashMap<i32, StreamingToolCall> = std::collections::HashMap::new();
+        let mut accumulated_server_tool_uses: std::collections::HashMap<i32, StreamingServerToolUse> = std::collections::HashMap::new();
         let mut held = Vec::new();
         let mut final_usage: Option<ProviderUsage> = None;
         let mut message_id: Option<String> = None;
@@ -1215,6 +1338,31 @@ where
                                     tracing::warn!("redacted_thinking block missing '{}' field", DATA_FIELD);
                                 }
                             }
+                            Some(SERVER_TOOL_USE_TYPE) => {
+                                if let Some(index) = block_index(&event.data) {
+                                    accumulated_server_tool_uses.insert(index, StreamingServerToolUse {
+                                        id: content_block
+                                            .get(ID_FIELD)
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or_default()
+                                            .to_string(),
+                                        name: content_block
+                                            .get(NAME_FIELD)
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or_default()
+                                            .to_string(),
+                                        input_json: String::new(),
+                                    });
+                                }
+                            }
+                            Some(TOOL_SEARCH_TOOL_RESULT_TYPE) => {
+                                // Arrives whole in the start event: no deltas, so the raw
+                                // block is complete as soon as it is announced.
+                                let mut message = Message::assistant()
+                                    .with_provider_native(TOOL_SEARCH_TOOL_RESULT_TYPE, content_block.clone());
+                                message.id = message_id.clone();
+                                yield (Some(message), None);
+                            }
                             _ => {}
                         }
                     }
@@ -1229,10 +1377,14 @@ where
                                 if held.is_empty() { yield (Some(message), None); } else { held.push(message); }
                             }
                             Ok(ContentBlockDelta::InputJsonDelta { partial_json }) => {
-                                if let Some(call) = block_index(&event.data)
-                                    .and_then(|index| accumulated_tool_calls.get_mut(&index))
-                                {
-                                    call.arguments.push_str(&partial_json);
+                                if let Some(index) = block_index(&event.data) {
+                                    if let Some(call) = accumulated_tool_calls.get_mut(&index) {
+                                        call.arguments.push_str(&partial_json);
+                                    } else if let Some(server_tool) =
+                                        accumulated_server_tool_uses.get_mut(&index)
+                                    {
+                                        server_tool.input_json.push_str(&partial_json);
+                                    }
                                 }
                             }
                             Ok(ContentBlockDelta::ThinkingDelta { thinking: t }) => {
@@ -1275,6 +1427,27 @@ where
                         }
                     }
                     if let Some(index) = block_index(&event.data) {
+                        if let Some(server_tool) = accumulated_server_tool_uses.remove(&index) {
+                            // Rebuild the block in Anthropic's own shape so it can be
+                            // echoed back verbatim on the next request.
+                            let input = if server_tool.input_json.trim().is_empty() {
+                                json!({})
+                            } else {
+                                crate::json::parse_tool_arguments(&server_tool.input_json)
+                                    .unwrap_or_else(|| json!({}))
+                            };
+                            let raw = json!({
+                                TYPE_FIELD: SERVER_TOOL_USE_TYPE,
+                                ID_FIELD: server_tool.id,
+                                NAME_FIELD: server_tool.name,
+                                INPUT_FIELD: input,
+                            });
+                            let mut message = Message::assistant()
+                                .with_provider_native(SERVER_TOOL_USE_TYPE, raw);
+                            message.id = message_id.clone();
+                            yield (Some(message), None);
+                        }
+
                         if let Some(call) = accumulated_tool_calls.remove(&index) {
                             let StreamingToolCall { id, name, arguments } = call;
                             let parsed_args = if arguments.is_empty() {
@@ -1826,6 +1999,54 @@ mod tests {
         let specs = format_tools(&three_tools(), &AnthropicFormatOptions::default());
         assert_eq!(specs.len(), 3);
         assert!(specs.iter().all(|spec| spec.get("defer_loading").is_none()));
+    }
+
+    #[test]
+    fn deferred_tools_are_marked_and_the_search_tool_is_declared_last() {
+        let options = AnthropicFormatOptions {
+            defer_tool_schemas: vec!["send_email".to_string(), "search_files".to_string()],
+            tool_search: Some("tool_search_tool_regex_20251119".to_string()),
+            ..Default::default()
+        };
+        let specs = format_tools(&three_tools(), &options);
+
+        assert_eq!(specs.len(), 4, "three definitions and the search tool");
+        assert!(specs[0].get("defer_loading").is_none());
+        assert_eq!(specs[1]["defer_loading"], json!(true));
+        assert_eq!(specs[2]["defer_loading"], json!(true));
+        assert_eq!(specs[3]["type"], "tool_search_tool_regex_20251119");
+        assert_eq!(specs[3]["name"], "tool_search_tool_regex");
+        assert!(specs[3].get("defer_loading").is_none());
+        assert!(specs[3].get("cache_control").is_some());
+    }
+
+    #[test]
+    fn the_bm25_search_tool_names_itself() {
+        let options = AnthropicFormatOptions {
+            tool_search: Some("tool_search_tool_bm25_20251119".to_string()),
+            ..Default::default()
+        };
+        let specs = format_tools(&three_tools(), &options);
+        assert_eq!(specs[3]["type"], "tool_search_tool_bm25_20251119");
+        assert_eq!(specs[3]["name"], "tool_search_tool_bm25");
+    }
+
+    #[test]
+    fn a_request_cannot_defer_every_tool() {
+        let options = AnthropicFormatOptions {
+            defer_tool_schemas: vec![
+                "get_weather".to_string(),
+                "send_email".to_string(),
+                "search_files".to_string(),
+            ],
+            tool_search: Some("tool_search_tool_regex_20251119".to_string()),
+            ..Default::default()
+        };
+        let specs = format_tools(&three_tools(), &options);
+
+        assert!(specs[0].get("defer_loading").is_none());
+        assert_eq!(specs[1]["defer_loading"], json!(true));
+        assert_eq!(specs[2]["defer_loading"], json!(true));
     }
 
     #[test]
@@ -3676,5 +3897,153 @@ mod tests {
             let request_messages = req["messages"].as_array().unwrap();
             assert_eq!(breakpoints(request_messages), vec![(0, 1)]);
         }
+    }
+
+    #[test]
+    fn a_search_result_loses_references_to_tools_the_request_does_not_declare() {
+        let reference = |name: &str| json!({"type": "tool_reference", "tool_name": name});
+        let message = Message::assistant().with_provider_native(
+            TOOL_SEARCH_TOOL_RESULT_TYPE,
+            json!({
+                "type": TOOL_SEARCH_TOOL_RESULT_TYPE,
+                "tool_use_id": "srvtoolu_1",
+                "content": {
+                    "type": "tool_search_tool_search_result",
+                    "tool_references": [reference("still_here"), reference("gone_with_the_extension")],
+                }
+            }),
+        );
+
+        let options = AnthropicFormatOptions {
+            known_tools: vec!["still_here".to_string()],
+            ..Default::default()
+        };
+        let formatted = format_messages_with_options(std::slice::from_ref(&message), &options);
+        let kept = &formatted[0]["content"][0]["content"]["tool_references"];
+        assert_eq!(kept.as_array().map(|a| a.len()), Some(1), "{formatted:?}");
+        assert_eq!(kept[0]["tool_name"], "still_here");
+
+        let untouched =
+            format_messages_with_options(&[message], &AnthropicFormatOptions::default());
+        assert_eq!(
+            untouched[0]["content"][0]["content"]["tool_references"]
+                .as_array()
+                .map(|a| a.len()),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn server_tool_blocks_survive_a_round_trip() -> Result<()> {
+        let response = json!({
+            "id": "msg_deferred",
+            "type": "message",
+            "role": "assistant",
+            "content": [
+                {"type": "text", "text": "Looking that up."},
+                {
+                    "type": "server_tool_use",
+                    "id": "srvtoolu_1",
+                    "name": "tool_search_tool_regex",
+                    "input": {"query": "calendar"}
+                },
+                {
+                    "type": "tool_search_tool_result",
+                    "tool_use_id": "srvtoolu_1",
+                    "content": {
+                        "type": "tool_search_tool_search_result",
+                        "tool_references": [
+                            {"type": "tool_reference", "tool_name": "calendar__get_events"}
+                        ]
+                    }
+                },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_1",
+                    "name": "calendar__get_events",
+                    "input": {"days": 7}
+                }
+            ],
+            "model": "claude-sonnet-4-6",
+            "stop_reason": "tool_use"
+        });
+
+        let message = response_to_message(&response)?;
+        assert_eq!(message.content.len(), 4, "{:?}", message.content);
+        let native: Vec<_> = message
+            .content
+            .iter()
+            .filter_map(|c| c.as_provider_native())
+            .collect();
+        assert_eq!(native.len(), 2);
+        assert_eq!(native[0].block_type, SERVER_TOOL_USE_TYPE);
+        assert_eq!(native[0].raw, response["content"][1]);
+        assert_eq!(native[1].block_type, TOOL_SEARCH_TOOL_RESULT_TYPE);
+        assert_eq!(native[1].raw, response["content"][2]);
+
+        let spec = format_messages(&[message]);
+        let blocks = spec[0]["content"].as_array().expect("content array");
+        assert_eq!(blocks.len(), 4);
+        assert_eq!(blocks[0]["type"], TEXT_TYPE);
+        assert_eq!(blocks[1], response["content"][1]);
+        assert_eq!(blocks[2], response["content"][2]);
+        assert_eq!(blocks[3]["type"], TOOL_USE_TYPE);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_streaming_server_tool_blocks() {
+        let events = concat!(
+            r#"data: {"type":"message_start","message":{"id":"msg_srv","role":"assistant","content":[],"model":"claude-sonnet-4-6","usage":{"input_tokens":10,"output_tokens":0}}}"#,
+            "\n",
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srvtoolu_1","name":"tool_search_tool_regex","input":{}}}"#,
+            "\n",
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"calen"}}"#,
+            "\n",
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"dar\"}"}}"#,
+            "\n",
+            r#"data: {"type":"content_block_stop","index":0}"#,
+            "\n",
+            r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_search_tool_result","tool_use_id":"srvtoolu_1","content":{"type":"tool_search_tool_search_result","tool_references":[{"type":"tool_reference","tool_name":"calendar__get_events"}]}}}"#,
+            "\n",
+            r#"data: {"type":"content_block_stop","index":1}"#,
+            "\n",
+            r#"data: {"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}"#,
+            "\n",
+            r#"data: {"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"Done."}}"#,
+            "\n",
+            r#"data: {"type":"content_block_stop","index":2}"#,
+            "\n",
+            r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":12}}"#,
+            "\n",
+            r#"data: {"type":"message_stop"}"#,
+        );
+
+        let mut native = Vec::new();
+        let mut text = Vec::new();
+        for result in collect_stream_results(events).await {
+            let Ok((Some(msg), _usage)) = result else {
+                continue;
+            };
+            for content in &msg.content {
+                if let Some(block) = content.as_provider_native() {
+                    native.push(block.clone());
+                } else if let Some(t) = content.as_text() {
+                    text.push(t.to_string());
+                }
+            }
+        }
+
+        assert_eq!(native.len(), 2);
+        assert_eq!(native[0].block_type, SERVER_TOOL_USE_TYPE);
+        assert_eq!(native[0].raw["id"], "srvtoolu_1");
+        assert_eq!(native[0].raw["name"], "tool_search_tool_regex");
+        assert_eq!(native[0].raw["input"], json!({"query": "calendar"}));
+        assert_eq!(native[1].block_type, TOOL_SEARCH_TOOL_RESULT_TYPE);
+        assert_eq!(
+            native[1].raw["content"]["tool_references"][0]["tool_name"],
+            "calendar__get_events"
+        );
+        assert_eq!(text, vec!["Done."]);
     }
 }

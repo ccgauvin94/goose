@@ -229,6 +229,10 @@ fn message_part_json(content: &MessageContent) -> Value {
         MessageContent::RedactedThinking(_) => json!({
             "type": "redacted_reasoning",
         }),
+        MessageContent::ProviderNative(block) => json!({
+            "type": "provider_native",
+            "block_type": block.block_type,
+        }),
         MessageContent::ToolConfirmationRequest(request) => json!({
             "type": "tool_confirmation",
             "id": request.id,

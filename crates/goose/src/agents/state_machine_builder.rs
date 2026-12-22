@@ -24,9 +24,9 @@ use crate::agents::state_machine::{
     GooseSkillSource, GooseToolApproval, InferenceRunner, McpPromptOperation, Operation,
     PlatformExtensionOperation, ProjectOperation, RecipeOperation, RetryOperation, SkillOperation,
     SlashCommandOperation, StateMachine, StatusOperation, Step, StopHookOperation,
-    StubDefinitionOperation, SubagentOperation, SubdirectoryHintOperation,
-    ThinkingRecoveryOperation, ToolApprovalOperation, ToolDeferral, ToolDeferralOperation,
-    ToolPairCompactionOperation, UnavailableDecisions, UnhandledToolCallsOperation, NO_SKILLS_HELP,
+    SubagentOperation, SubdirectoryHintOperation, ThinkingRecoveryOperation, ToolApprovalOperation,
+    ToolDeferral, ToolDeferralOperation, ToolPairCompactionOperation, UnavailableDecisions,
+    UnhandledToolCallsOperation, NO_SKILLS_HELP,
 };
 use crate::agents::subagent_handler::ForegroundSubagentRunner;
 use crate::agents::tool_deferral::ToolDeferralStrategy;
@@ -132,10 +132,8 @@ pub(crate) fn build_state_machine(
         context_relevance,
     } = config;
     let manages_own_context = provider.manages_own_context();
-    // The preparer takes the strategy and the pin list; the operations take the
-    // built helper, which needs the same two things.
     let always_load: HashSet<String> = always_load_tools.iter().cloned().collect();
-    let tool_deferral = Arc::new(ToolDeferral::new(deferral, always_load_tools));
+    let deferral_tools = Arc::new(ToolDeferral::new(deferral, always_load_tools));
 
     let skills: Arc<dyn Operation<Session, GooseEffect> + '_> = Arc::new(
         SkillOperation::new(Arc::new(GooseSkillSource)).with_no_skills_help(NO_SKILLS_HELP),
@@ -174,10 +172,6 @@ pub(crate) fn build_state_machine(
         ));
     }
     operations.extend([
-        Arc::new(StubDefinitionOperation::new(
-            Arc::clone(&tool_snapshot),
-            Arc::clone(&tool_deferral),
-        )) as Arc<dyn Operation<_, _>>,
         Arc::new(
             FinalOutputOperation::new(
                 Arc::new(GooseFinalOutputSchemaSource),
@@ -204,11 +198,12 @@ pub(crate) fn build_state_machine(
         Arc::new(ExtensionOperation::new(Arc::new(GooseExtensions::new(
             Arc::clone(&services),
             Arc::clone(&tool_snapshot),
-            Arc::clone(&tool_deferral),
+            Arc::clone(&deferral_tools),
         )))),
         Arc::new(ToolDeferralOperation::new(
+            Arc::clone(&services),
             Arc::clone(&tool_snapshot),
-            tool_deferral,
+            deferral_tools,
         )),
         Arc::new(UnhandledToolCallsOperation::new()),
         Arc::new(

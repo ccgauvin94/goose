@@ -943,6 +943,17 @@ impl StateMachineServices {
         .await
     }
 
+    pub(super) fn turn_settings(
+        &self,
+        provider: &dyn Provider,
+        model_config: &oi_kit_providers::model::ModelConfig,
+    ) -> TurnSettings {
+        match &self.turn_settings {
+            Some(settings) => settings.clone(),
+            None => TurnSettings::from_config(provider, model_config),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn create_state_machine_with_lease(
         self: &Arc<Self>,
@@ -954,10 +965,7 @@ impl StateMachineServices {
         steer_queue: SteerQueue,
         tool_snapshot: Arc<StdMutex<Option<Arc<ToolSnapshot>>>>,
     ) -> Result<StateMachine<'_, Session, GooseEffect>> {
-        let settings = match &self.turn_settings {
-            Some(settings) => settings.clone(),
-            None => TurnSettings::from_config(provider.as_ref(), &model_config),
-        };
+        let settings = self.turn_settings(provider.as_ref(), &model_config);
         let max_turns = session_config.max_turns.unwrap_or(settings.max_turns);
         let compaction_threshold = crate::context_mgmt::capped_compaction_threshold(
             settings.compaction_threshold,
