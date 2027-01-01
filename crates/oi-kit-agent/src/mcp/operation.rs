@@ -156,6 +156,12 @@ where
         Ok(tools.into_iter().filter(is_tool_visible_to_model).collect())
     }
 
+    async fn execution_tools(&self, session: &S) -> Result<Vec<Tool>> {
+        let lease = self.source.advertise(session).await?;
+        let tools = self.source.execution_tools(session, &lease).await?;
+        Ok(tools.into_iter().filter(is_tool_visible_to_model).collect())
+    }
+
     async fn prompt_parts(
         &self,
         session: &S,

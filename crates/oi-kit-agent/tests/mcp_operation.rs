@@ -275,3 +275,68 @@ async fn manager_release_keeps_an_in_flight_call_alive_until_completion() -> Res
     assert_eq!(*fixture.host.dropped.lock().unwrap(), vec!["original"]);
     Ok(())
 }
+
+struct WithholdingSource {
+    manager: Arc<ExtensionManager<Config>>,
+    selection: Mutex<Vec<Config>>,
+}
+
+#[async_trait]
+impl ExtensionSource<Session, Config> for WithholdingSource {
+    async fn advertise(&self, session: &Session) -> Result<ExtensionLease<Config>> {
+        let set = ExtensionSet::new(session.id(), None, self.selection.lock().unwrap().clone())?;
+        Ok(self.manager.resolve(&set).await)
+    }
+
+    async fn tools(
+        &self,
+        _session: &Session,
+        _lease: &ExtensionLease<Config>,
+    ) -> Result<Vec<Tool>> {
+        Ok(Vec::new())
+    }
+
+    async fn execution_tools(
+        &self,
+        _session: &Session,
+        lease: &ExtensionLease<Config>,
+    ) -> Result<Vec<Tool>> {
+        Ok(lease.tools().await)
+    }
+}
+
+#[tokio::test]
+async fn withheld_execution_tools_reach_inference_permissions() -> Result<()> {
+    let host = Arc::new(Host::default());
+    let manager = Arc::new(ExtensionManager::new(
+        Arc::new(host.clone()),
+        Arc::new(ActionRequiredManager::new()),
+        ClientContext::new("test", "1"),
+    ));
+    let source = Arc::new(WithholdingSource {
+        manager: manager.clone(),
+        selection: Mutex::new(vec![Config("original")]),
+    });
+    let operation = Arc::new(ExtensionOperation::new(source));
+    let machine: StateMachine<'static, Session> =
+        StateMachine::new(vec![Step::Operation(operation)], CancellationToken::new());
+    let session = Session {
+        conversation: Conversation::new_unvalidated([Message::user().with_text("echo")]),
+    };
+
+    let input = machine
+        .collect_inference_input(&session, &session.conversation)
+        .await?;
+
+    assert!(input.tools.is_empty(), "tools() withholds all tools");
+    let names: Vec<&str> = input
+        .execution_tools
+        .iter()
+        .map(|tool| tool.name.as_ref())
+        .collect();
+    assert!(
+        names.contains(&"server__echo"),
+        "execution_tools() tools must reach inference permissions, got: {names:?}"
+    );
+    Ok(())
+}
