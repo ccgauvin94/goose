@@ -488,6 +488,32 @@ async fn wrapper_recovers_calls_with_backticks_in_json_arguments() -> Result<()>
 }
 
 #[tokio::test]
+async fn wrapper_recovers_calls_after_midline_angle_bracket() -> Result<()> {
+    let (pipeline, api) = test_pipeline().await?;
+    let pipeline = pipeline.with_wrapper_deferral();
+    // A `>` mid-line after a protocol frame is not a blockquote. The line-prefix
+    // check must read the original text, not the masked text where the frame is
+    // replaced with spaces.
+    api.on("add after angle bracket").reply(format!(
+        "[TOOL_CALLS]{ADD}[ARGS]{{\"value\":1}} > [TOOL_CALLS]{ADD}[ARGS]{{\"value\":2}}"
+    ));
+    api.on("result: 3").reply("three");
+
+    let result = pipeline.run(["add after angle bracket"]).await?;
+
+    assert_eq!(pipeline.calculator_total(), 3);
+    assert_eq!(api.call_count(), 2);
+    assert!(result
+        .conversation()
+        .messages()
+        .iter()
+        .all(|message| !message.as_concat_text().contains("[TOOL_CALLS]")));
+    result.assert_message(-2, ToolResponse, "result: 3");
+    result.assert_message(-1, Agent, "three");
+    Ok(())
+}
+
+#[tokio::test]
 async fn deferred_tools_follow_the_conversation_lifecycle() -> Result<()> {
     let (pipeline, api) = test_pipeline().await?;
     let pipeline = pipeline.with_deferred_tools();

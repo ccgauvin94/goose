@@ -710,11 +710,11 @@ fn parse_leaked_tool_calls(
             break;
         };
         let position = cursor + found;
-        let line_start = masked
+        let line_start = text
             .get(..position)
             .and_then(|before| before.rfind('\n'))
             .map_or(0, |index| index + 1);
-        let line_prefix = masked.get(line_start..position).unwrap_or_default();
+        let line_prefix = text.get(line_start..position).unwrap_or_default();
         let quoted = code.iter().any(|span| span.contains(&position))
             || line_prefix.trim_start().starts_with('>');
         if quoted {
