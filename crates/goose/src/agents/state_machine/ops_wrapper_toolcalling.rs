@@ -694,9 +694,6 @@ fn scan_frame(text: &str, cursor: usize) -> FrameScan {
     {
         return FrameScan::Malformed;
     }
-    // Another marker before [ARGS] means this frame is malformed: the [ARGS]
-    // belongs to a later frame, and masking across it would erase Markdown
-    // context (for example an opening fence) between the two markers.
     let name_end = start + LEAKED_MARKER.len() + args_offset;
     let json_start = name_end + LEAKED_ARGS.len();
     let Some(json) = text.get(json_start..) else {
@@ -907,9 +904,13 @@ fn prepare_tool_requests(
             }
         }
 
+        let exact_available = available_tools
+            .iter()
+            .any(|tool| tool.name == tool_call.name);
         if !advertised_tools
             .iter()
             .any(|tool| tool.name == tool_call.name)
+            && !exact_available
         {
             if let Some(recovered) = recover_mangled_tool_name(
                 &tool_call.name,
@@ -918,10 +919,7 @@ fn prepare_tool_requests(
                     .map(|(name, owner)| (*name, owner.as_deref())),
             ) {
                 tool_call.name = recovered.into();
-            } else if !available_tools
-                .iter()
-                .any(|tool| tool.name == tool_call.name)
-            {
+            } else if !exact_available {
                 if let Some(recovered) = recover_mangled_tool_name(
                     &tool_call.name,
                     available_owners
@@ -988,6 +986,30 @@ mod tests {
             .unwrap()
             .name
             .as_ref()
+    }
+
+    #[test]
+    fn exact_deferred_match_is_not_recovered_to_advertised_alias() {
+        let schema = object!({"type": "object"});
+        let advertised = vec![
+            Tool::new("server__foo", "first tool", schema.clone()).with_meta(
+                rmcp::model::MetaObject(
+                    serde_json::json!({ "goose_extension": "server" })
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                ),
+            ),
+        ];
+        let available = vec![
+            advertised[0].clone(),
+            Tool::new("server__server__foo", "deferred tool", schema),
+        ];
+        let mut message = request("server__server__foo");
+
+        prepare_tool_requests(&mut message, &advertised, &available);
+
+        assert_eq!(tool_name(&message), "server__server__foo");
     }
 
     #[test]
