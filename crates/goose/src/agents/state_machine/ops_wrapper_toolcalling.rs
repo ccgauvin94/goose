@@ -685,6 +685,18 @@ fn scan_frame(text: &str, cursor: usize) -> FrameScan {
     let Some(args_offset) = after_marker.find(LEAKED_ARGS) else {
         return FrameScan::Malformed;
     };
+    // Another marker before [ARGS] means this frame is malformed: the [ARGS]
+    // belongs to a later frame, and masking across it would erase Markdown
+    // context (for example an opening fence) between the two markers.
+    if after_marker
+        .get(..args_offset)
+        .is_some_and(|before_args| before_args.contains(LEAKED_MARKER))
+    {
+        return FrameScan::Malformed;
+    }
+    // Another marker before [ARGS] means this frame is malformed: the [ARGS]
+    // belongs to a later frame, and masking across it would erase Markdown
+    // context (for example an opening fence) between the two markers.
     let name_end = start + LEAKED_MARKER.len() + args_offset;
     let json_start = name_end + LEAKED_ARGS.len();
     let Some(json) = text.get(json_start..) else {
@@ -1255,6 +1267,34 @@ mod tests {
         );
         assert!(!message.as_concat_text().contains("[/TOOL_CALLS]"));
         assert!(message.as_concat_text().contains("done"));
+    }
+
+    #[test]
+    fn marker_without_args_does_not_mask_across_to_next_frame() {
+        let advertised = vec![Tool::new(
+            "calculator__add",
+            "add a value",
+            object!({"type": "object"}),
+        )];
+        let available = advertised.clone();
+        // A blockquoted mention of the marker (no [ARGS] on its line) followed
+        // by a fenced example. The mention's scan must not reach the [ARGS] in
+        // the fenced frame and mask the opening fence.
+        let original = "> [TOOL_CALLS] is the opening marker.\n```\n[TOOL_CALLS]calculator__add[ARGS]{\"value\":1}\n```";
+        let mut message = Message::assistant().with_text(original);
+
+        recover_leaked_tool_calls(&mut message, &advertised, &available);
+
+        // The fenced example stays text: it is quoted Markdown, not a live call.
+        assert!(
+            message
+                .content
+                .iter()
+                .all(|content| content.as_tool_request().is_none()),
+            "fenced example should not be recovered"
+        );
+        assert!(message.as_concat_text().contains("[TOOL_CALLS]"));
+        assert!(message.as_concat_text().contains("```"));
     }
 
     #[test]
