@@ -7,19 +7,24 @@ use async_trait::async_trait;
 use oi_kit_agent::{
     action_required_manager::ActionRequiredManager,
     extension::{ExtensionConfig, ExtensionResult},
+    inference::{InferenceEffect, InferenceRunner},
     machine::{MachineSession, StateMachine, Step},
     mcp::{
         client::{ConnectContext, McpCallContext, McpClientTrait},
         ClientContext, Container, ExtensionHost, ExtensionLease, ExtensionManager,
         ExtensionOperation, ExtensionSet, ExtensionSource, ExtensionSpec,
     },
-    operation::{ConversationEffect, Emitter},
+    operation::{ConversationEffect, Emitter, Inference, OperationResult},
     unhandled_tool_calls::UnhandledToolCallsOperation,
 };
+use oi_kit_provider_types::base::{MessageStream, Provider};
+use oi_kit_provider_types::conversation::token_usage::ProviderUsage;
 use oi_kit_provider_types::conversation::{message::Message, Conversation};
+use oi_kit_provider_types::errors::ProviderError;
+use oi_kit_provider_types::model::ModelConfig;
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ContentBlock, InitializeResult, JsonObject,
-    ListToolsResult, Tool,
+    ListToolsResult, Role, Tool,
 };
 use tokio::sync::{mpsc, Notify};
 use tokio_util::sync::CancellationToken;
@@ -338,5 +343,126 @@ async fn withheld_execution_tools_reach_inference_permissions() -> Result<()> {
         names.contains(&"server__echo"),
         "execution_tools() tools must reach inference permissions, got: {names:?}"
     );
+    Ok(())
+}
+
+enum Effect {
+    Message(Box<Message>),
+    Usage,
+}
+
+impl From<Message> for Effect {
+    fn from(message: Message) -> Self {
+        Self::Message(Box::new(message))
+    }
+}
+
+impl InferenceEffect for Effect {
+    fn record_usage(_usage: ProviderUsage) -> Self {
+        Self::Usage
+    }
+}
+
+impl oi_kit_agent::operation::MachineEffect for Effect {
+    fn ensure_message_ids(&mut self) {}
+}
+
+struct EchoCallProvider;
+
+#[async_trait]
+impl Provider for EchoCallProvider {
+    fn get_name(&self) -> &str {
+        "echo-call"
+    }
+
+    async fn stream(
+        &self,
+        _model_config: &ModelConfig,
+        _system: &str,
+        _messages: &[Message],
+        _tools: &[Tool],
+    ) -> Result<MessageStream, ProviderError> {
+        Ok(Box::pin(futures::stream::iter([Ok((
+            Some(
+                Message::assistant()
+                    .with_tool_request("call-1", Ok(CallToolRequestParams::new("server__echo"))),
+            ),
+            None,
+        ))])))
+    }
+}
+
+#[tokio::test]
+async fn withheld_tool_call_is_not_rejected_by_inference() -> Result<()> {
+    let host = Arc::new(Host::default());
+    let manager = Arc::new(ExtensionManager::new(
+        Arc::new(host.clone()),
+        Arc::new(ActionRequiredManager::new()),
+        ClientContext::new("test", "1"),
+    ));
+    let source = Arc::new(WithholdingSource {
+        manager: manager.clone(),
+        selection: Mutex::new(vec![Config("original")]),
+    });
+    let operation: Arc<ExtensionOperation<Session, Config>> =
+        Arc::new(ExtensionOperation::new(source));
+    let machine: StateMachine<'static, Session, Effect> = StateMachine::new(
+        vec![Step::Operation(operation.clone())],
+        CancellationToken::new(),
+    );
+    let runner = InferenceRunner::<Session, Effect>::new(
+        Arc::new(EchoCallProvider),
+        ModelConfig::new("test"),
+    );
+    let session = Session {
+        conversation: Conversation::new_unvalidated([Message::user().with_text("echo")]),
+    };
+
+    let input = machine
+        .collect_inference_input(&session, &session.conversation)
+        .await?;
+    let operations: Vec<Arc<dyn oi_kit_agent::operation::Operation<Session, Effect>>> =
+        vec![operation];
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let emit = Emitter::new(tx, CancellationToken::new());
+
+    let result = runner
+        .infer_with_operations(&session, &session.conversation, input, &operations, &emit)
+        .await?;
+
+    let OperationResult::Applied(result) = result else {
+        panic!("inference did not apply");
+    };
+    let messages: Vec<&Message> = result
+        .effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Message(message) => Some(message.as_ref()),
+            Effect::Usage => None,
+        })
+        .collect();
+    // The withheld tool call must not be answered with a "not available" error.
+    let has_error_response = messages.iter().any(|message| {
+        message.content.iter().any(|content| {
+            content.as_tool_response().is_some_and(|response| {
+                response
+                    .tool_result
+                    .as_ref()
+                    .is_ok_and(|result| result.is_error == Some(true))
+            })
+        })
+    });
+    assert!(
+        !has_error_response,
+        "withheld tool call was rejected: {messages:?}"
+    );
+    // The assistant message with the tool request must be present.
+    assert!(messages.iter().any(|message| {
+        message.role == Role::Assistant
+            && message
+                .content
+                .iter()
+                .any(|content| content.as_tool_request().is_some())
+    }));
     Ok(())
 }

@@ -647,47 +647,86 @@ fn inline_code_spans(text: &str, start: usize, end: usize, spans: &mut Vec<Range
     }
 }
 
+const LEAKED_MARKER: &str = "[TOOL_CALLS]";
+const LEAKED_ARGS: &str = "[ARGS]";
+const LEAKED_CLOSE: &str = "[/TOOL_CALLS]";
+
+/// A parsed protocol frame: `[TOOL_CALLS]name[ARGS]{json}[/TOOL_CALLS]`.
+struct Frame {
+    /// Byte offset of the `[TOOL_CALLS]` marker.
+    start: usize,
+    /// Byte offset just before `[ARGS]` (end of the tool name).
+    name_end: usize,
+    /// Byte offset just past the frame (JSON plus optional closing tag).
+    end: usize,
+    /// The parsed JSON object.
+    arguments: serde_json::Map<String, serde_json::Value>,
+}
+
+enum FrameScan {
+    Frame(Frame),
+    /// No `[TOOL_CALLS]` marker remains.
+    Done,
+    /// A marker was found but the frame is malformed.
+    Malformed,
+}
+
+/// Scans for the next protocol frame at or after `cursor`. Whitespace between the
+/// JSON object and an optional `[/TOOL_CALLS]` closing tag is consumed as part of
+/// the frame.
+fn scan_frame(text: &str, cursor: usize) -> FrameScan {
+    let Some(found) = text.get(cursor..).and_then(|rest| rest.find(LEAKED_MARKER)) else {
+        return FrameScan::Done;
+    };
+    let start = cursor + found;
+    let Some(after_marker) = text.get(start + LEAKED_MARKER.len()..) else {
+        return FrameScan::Malformed;
+    };
+    let Some(args_offset) = after_marker.find(LEAKED_ARGS) else {
+        return FrameScan::Malformed;
+    };
+    let name_end = start + LEAKED_MARKER.len() + args_offset;
+    let json_start = name_end + LEAKED_ARGS.len();
+    let Some(json) = text.get(json_start..) else {
+        return FrameScan::Malformed;
+    };
+    let mut stream = serde_json::Deserializer::from_str(json).into_iter::<serde_json::Value>();
+    let Some(Ok(serde_json::Value::Object(arguments))) = stream.next() else {
+        return FrameScan::Malformed;
+    };
+    let mut end = json_start + stream.byte_offset();
+    let mut probe = end;
+    while probe < text.len() && text.as_bytes()[probe].is_ascii_whitespace() {
+        probe += 1;
+    }
+    if text
+        .get(probe..)
+        .is_some_and(|rest| rest.starts_with(LEAKED_CLOSE))
+    {
+        end = probe + LEAKED_CLOSE.len();
+    }
+    FrameScan::Frame(Frame {
+        start,
+        name_end,
+        end,
+        arguments,
+    })
+}
+
 /// Replaces protocol frame regions (`[TOOL_CALLS]name[ARGS]{json}[/TOOL_CALLS]`) with
 /// spaces, preserving byte offsets and newlines. Markdown quote detection runs on the
 /// masked text so backticks inside JSON arguments cannot pair across frames and cause a
 /// later marker to be misclassified as quoted.
 fn mask_protocol_frames(text: &str) -> String {
-    const MARKER: &str = "[TOOL_CALLS]";
-    const ARGS: &str = "[ARGS]";
     let mut masked: Vec<u8> = text.as_bytes().to_vec();
     let mut cursor = 0usize;
-    while let Some(found) = text.get(cursor..).and_then(|rest| rest.find(MARKER)) {
-        let position = cursor + found;
-        let Some(after_marker) = text.get(position + MARKER.len()..) else {
-            break;
-        };
-        let Some(args_offset) = after_marker.find(ARGS) else {
-            break;
-        };
-        let json_start = position + MARKER.len() + args_offset + ARGS.len();
-        let Some(json_slice) = text.get(json_start..) else {
-            break;
-        };
-        let mut stream =
-            serde_json::Deserializer::from_str(json_slice).into_iter::<serde_json::Value>();
-        match stream.next() {
-            Some(Ok(_)) => {
-                let mut frame_end = json_start + stream.byte_offset();
-                if text
-                    .get(frame_end..)
-                    .is_some_and(|rest| rest.starts_with("[/TOOL_CALLS]"))
-                {
-                    frame_end += "[/TOOL_CALLS]".len();
-                }
-                for byte in &mut masked[position..frame_end] {
-                    if *byte != b'\n' {
-                        *byte = b' ';
-                    }
-                }
-                cursor = frame_end;
+    while let FrameScan::Frame(frame) = scan_frame(text, cursor) {
+        for byte in &mut masked[frame.start..frame.end] {
+            if *byte != b'\n' {
+                *byte = b' ';
             }
-            _ => break,
         }
+        cursor = frame.end;
     }
     String::from_utf8(masked).unwrap_or_else(|_| text.to_string())
 }
@@ -698,14 +737,13 @@ fn parse_leaked_tool_calls(
     advertised_tools: &[Tool],
     available_tools: &[Tool],
 ) -> (String, Vec<MessageContentBlock>) {
-    const MARKER: &str = "[TOOL_CALLS]";
     let masked = mask_protocol_frames(text);
     let code = code_spans(&masked);
     let mut remainder = String::new();
     let mut calls = Vec::new();
     let mut cursor = 0usize;
     loop {
-        let Some(found) = text.get(cursor..).and_then(|rest| rest.find(MARKER)) else {
+        let Some(found) = text.get(cursor..).and_then(|rest| rest.find(LEAKED_MARKER)) else {
             remainder.push_str(text.get(cursor..).unwrap_or_default());
             break;
         };
@@ -719,67 +757,64 @@ fn parse_leaked_tool_calls(
             || line_prefix.trim_start().starts_with('>');
         if quoted {
             remainder.push_str(
-                text.get(cursor..position + MARKER.len())
+                text.get(cursor..position + LEAKED_MARKER.len())
                     .unwrap_or_default(),
             );
-            cursor = position + MARKER.len();
+            cursor = position + LEAKED_MARKER.len();
             continue;
         }
         remainder.push_str(text.get(cursor..position).unwrap_or_default());
-        let after_marker = text.get(position + MARKER.len()..).unwrap_or_default();
-        let Some((name, json_slice)) = after_marker.split_once("[ARGS]") else {
-            remainder.push_str(text.get(position..).unwrap_or_default());
-            break;
-        };
-        let name = name.trim();
-        let mut stream =
-            serde_json::Deserializer::from_str(json_slice).into_iter::<serde_json::Value>();
-        let Some(Ok(serde_json::Value::Object(arguments))) = stream.next() else {
-            remainder.push_str(text.get(position..).unwrap_or_default());
-            break;
-        };
-        let json_start = position + MARKER.len() + (after_marker.len() - json_slice.len());
-        let hidden_mcp_tool = available_tools
-            .iter()
-            .any(|tool| tool.name.as_ref() == name)
-            && !advertised_tools
-                .iter()
-                .any(|tool| tool.name.as_ref() == name);
-        let known = name == CALL_TOOL
-            || hidden_mcp_tool
-            || advertised_tools
-                .iter()
-                .any(|tool| tool.name.as_ref() == name);
-        if !known {
-            remainder.push_str(text.get(position..).unwrap_or_default());
-            break;
+        match scan_frame(text, cursor) {
+            FrameScan::Frame(frame) => {
+                let name = text
+                    .get(position + LEAKED_MARKER.len()..frame.name_end)
+                    .unwrap_or_default()
+                    .trim();
+                let hidden_mcp_tool = available_tools
+                    .iter()
+                    .any(|tool| tool.name.as_ref() == name)
+                    && !advertised_tools
+                        .iter()
+                        .any(|tool| tool.name.as_ref() == name);
+                let known = name == CALL_TOOL
+                    || hidden_mcp_tool
+                    || advertised_tools
+                        .iter()
+                        .any(|tool| tool.name.as_ref() == name);
+                if !known {
+                    remainder.push_str(text.get(position..).unwrap_or_default());
+                    break;
+                }
+                let request = if hidden_mcp_tool {
+                    let arguments_json =
+                        serde_json::to_string(&serde_json::Value::Object(frame.arguments))
+                            .unwrap_or_else(|_| "{}".to_string());
+                    let mut wrapper_arguments = serde_json::Map::new();
+                    wrapper_arguments.insert(
+                        "tool".to_string(),
+                        serde_json::Value::String(name.to_string()),
+                    );
+                    wrapper_arguments.insert(
+                        "arguments_json".to_string(),
+                        serde_json::Value::String(arguments_json),
+                    );
+                    CallToolRequestParams::new(CALL_TOOL).with_arguments(wrapper_arguments)
+                } else {
+                    CallToolRequestParams::new(name.to_string()).with_arguments(frame.arguments)
+                };
+                let id = format!("call_leaked_{}", Uuid::new_v4());
+                calls.push(MessageContentBlock::tool_request(id, Ok(request)));
+                cursor = frame.end;
+            }
+            FrameScan::Done => {
+                remainder.push_str(text.get(cursor..).unwrap_or_default());
+                break;
+            }
+            FrameScan::Malformed => {
+                remainder.push_str(text.get(position..).unwrap_or_default());
+                break;
+            }
         }
-        let request = if hidden_mcp_tool {
-            let arguments_json = serde_json::to_string(&serde_json::Value::Object(arguments))
-                .unwrap_or_else(|_| "{}".to_string());
-            let mut wrapper_arguments = serde_json::Map::new();
-            wrapper_arguments.insert(
-                "tool".to_string(),
-                serde_json::Value::String(name.to_string()),
-            );
-            wrapper_arguments.insert(
-                "arguments_json".to_string(),
-                serde_json::Value::String(arguments_json),
-            );
-            CallToolRequestParams::new(CALL_TOOL).with_arguments(wrapper_arguments)
-        } else {
-            CallToolRequestParams::new(name.to_string()).with_arguments(arguments)
-        };
-        let id = format!("call_leaked_{}", Uuid::new_v4());
-        calls.push(MessageContentBlock::tool_request(id, Ok(request)));
-        let mut next = json_start + stream.byte_offset();
-        if text
-            .get(next..)
-            .is_some_and(|rest| rest.starts_with("[/TOOL_CALLS]"))
-        {
-            next += "[/TOOL_CALLS]".len();
-        }
-        cursor = next;
     }
     (remainder, calls)
 }
@@ -1197,6 +1232,33 @@ mod tests {
         assert_eq!(text.get(spans[0].clone()), Some("```rust\ncode\n```\n"));
         assert_eq!(text.get(spans[1].clone()), Some("`inline`"));
         assert_eq!(text.get(spans[2].clone()), Some("~~~\nunclosed tilde"));
+    }
+
+    #[test]
+    fn closing_tag_after_whitespace_is_consumed() {
+        let advertised = vec![Tool::new(
+            "calculator__add",
+            "add a value",
+            object!({"type": "object"}),
+        )];
+        let available = advertised.clone();
+        let original = "[TOOL_CALLS]calculator__add[ARGS]{\"value\":1}  [/TOOL_CALLS] done";
+        let mut message = Message::assistant().with_text(original);
+
+        recover_leaked_tool_calls(&mut message, &advertised, &available);
+
+        let calls: Vec<_> = message
+            .content
+            .iter()
+            .filter_map(MessageContent::as_tool_request)
+            .collect();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].tool_call.as_ref().unwrap().name.as_ref(),
+            "calculator__add"
+        );
+        assert!(!message.as_concat_text().contains("[/TOOL_CALLS]"));
+        assert!(message.as_concat_text().contains("done"));
     }
 
     #[test]
