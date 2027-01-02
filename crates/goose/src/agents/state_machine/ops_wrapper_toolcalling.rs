@@ -806,11 +806,7 @@ fn parse_leaked_tool_calls(
                 calls.push(MessageContentBlock::tool_request(id, Ok(request)));
                 cursor = frame.end;
             }
-            FrameScan::Done => {
-                remainder.push_str(text.get(cursor..).unwrap_or_default());
-                break;
-            }
-            FrameScan::Malformed => {
+            FrameScan::Done | FrameScan::Malformed => {
                 remainder.push_str(text.get(position..).unwrap_or_default());
                 break;
             }
